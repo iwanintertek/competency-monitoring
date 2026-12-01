@@ -1,0 +1,6 @@
+{
+  "name": "Competency & Training Document Hub",
+  "description": "Personnel Competency & Training Management System with private Training & Certification document management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
