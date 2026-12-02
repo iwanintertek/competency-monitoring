@@ -199,16 +199,16 @@ async function seedInitialData() {
   try {
     await client.query('BEGIN');
     for (const person of seed.personnel) {
-      await client.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
+      await client.query('INSERT INTO personnel (id,data) VALUES ($1,$2) ON CONFLICT (id) DO NOTHING', [person.id, person]);
     }
     for (const cert of seed.catalog) {
-      await client.query('INSERT INTO certifications (id,data) VALUES ($1,$2)', [cert.id, cert]);
+      await client.query('INSERT INTO certifications (id,data) VALUES ($1,$2) ON CONFLICT (id) DO NOTHING', [cert.id, cert]);
     }
     for (const record of seed.training) {
       const cert = seed.catalog.find((item) => item.competency_code === record.competency_code);
       if (!cert || !seed.personnel.some((person) => person.id === record.personnel_id)) continue;
       await client.query(
-        'INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4)',
+        'INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO NOTHING',
         [record.id, record.personnel_id, cert.id, record],
       );
     }
