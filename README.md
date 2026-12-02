@@ -19,4 +19,7 @@ This repository is configured for Dokploy and builds as a Docker image:
 - Container port: `80`
 - Domain: `competencymonitoring.vector-intertek.web.id`
 
-Dokploy should be connected to the `iwanintertek/competency-monitoring` GitHub repository. Pushes to `main` can then trigger deployments. Runtime secrets belong in Dokploy's application environment; do not commit `.env.local` or other secret files.
+Dokploy project: `competency-monitoring`, environment: `production`, application: `competency-monitoring-web`.
+Pushes to `main` should trigger deployments after its GitHub provider is connected in Dokploy.
+
+The Dokploy API URL and API key belong in the ignored local `.env.dokploy` file. Never commit that file. Runtime secrets belong in the Dokploy application's environment, not in the frontend bundle.
