@@ -44,7 +44,7 @@ export interface PersonnelDocumentRecord {
   original_filename: string;
   file_extension: SupportedExtension;
   category: DocumentCategory;
-  storage_provider: 'sumopod_vps';
+  storage_provider: 'rustfs' | 'sumopod_vps';
   storage_file_id: string;
   mime_type: string;
   file_size: number;

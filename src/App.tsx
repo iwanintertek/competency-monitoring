@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bell,
@@ -8,6 +8,7 @@ import {
   Eye,
   FileText,
   Lock,
+  LogOut,
   Menu,
   RefreshCw,
   Search,
@@ -20,42 +21,40 @@ import { DocumentViewerModal } from './components/DocumentViewerModal';
 import { NotificationsDrawer } from './components/NotificationsDrawer';
 import { PersonnelDirectoryView } from './components/PersonnelDirectoryView';
 import { Sidebar } from './components/Sidebar';
+import { LoginView } from './components/LoginView';
 import { StoragePolicyView } from './components/StoragePolicyView';
 import { TrainingParticipantsView } from './components/TrainingParticipantsView';
 import { UploadHistoryView } from './components/UploadHistoryView';
 import { UploadReplaceModal } from './components/UploadReplaceModal';
-import {
-  INITIAL_AUDIT_LOGS,
-  INITIAL_CERTIFICATION_CATALOG,
-  INITIAL_NOTIFICATIONS,
-  INITIAL_STORAGE_POLICY,
-  INITIAL_TRAINING_RECORDS,
-  PERSONNEL_DIRECTORY,
-} from './data/mockTrainingData';
+import { INITIAL_STORAGE_POLICY } from './data/mockTrainingData';
 import {
   AppNotification,
-  AuditActionType,
   CertificationCatalogItem,
   DocumentAuditEntry,
   DocumentCategory,
   NavSection,
-  PersonnelDocumentRecord,
   PersonnelMember,
   StoragePolicyConfig,
   TrainingRecord,
   UserRole,
 } from './types/training';
 import {
-  buildPrivateStoragePath,
   canUserPerformAction,
-  CURRENT_USER_BY_ROLE,
   formatDisplayDate,
   formatFileSize,
-  generateSampleCertificateImageBlob,
-  getExtensionFromFilename,
   getTrainingComplianceState,
   getValidUntilDetail,
 } from './utils/fileHelpers';
+
+async function apiRequest(path: string, init: RequestInit = {}) {
+  const response = await fetch(path, { ...init, credentials: 'same-origin' });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || `Request failed (${response.status}).`);
+  }
+  if (response.status === 204) return null;
+  return response.json();
+}
 
 type StatusFilter = 'all' | 'attached' | 'missing' | 'expiring';
 
@@ -77,18 +76,21 @@ const SECTION_BREADCRUMBS: Record<NavSection, string> = {
 };
 
 export default function App() {
+  const [authenticated, setAuthenticated] = useState(false);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authError, setAuthError] = useState('');
   const [activeSection, setActiveSection] = useState<NavSection>('training');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [personnelList, setPersonnelList] = useState<PersonnelMember[]>(PERSONNEL_DIRECTORY);
-  const [records, setRecords] = useState<TrainingRecord[]>(INITIAL_TRAINING_RECORDS);
+  const [personnelList, setPersonnelList] = useState<PersonnelMember[]>([]);
+  const [records, setRecords] = useState<TrainingRecord[]>([]);
   const [certificationCatalog, setCertificationCatalog] = useState<
     CertificationCatalogItem[]
-  >(INITIAL_CERTIFICATION_CATALOG);
-  const [auditLogs, setAuditLogs] = useState<DocumentAuditEntry[]>(INITIAL_AUDIT_LOGS);
-  const [notifications, setNotifications] = useState<AppNotification[]>(INITIAL_NOTIFICATIONS);
+  >([]);
+  const [auditLogs, setAuditLogs] = useState<DocumentAuditEntry[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [policy, setPolicy] = useState<StoragePolicyConfig>(INITIAL_STORAGE_POLICY);
-  const [currentRole, setCurrentRole] = useState<UserRole>('hr_admin');
+  const currentRole: UserRole = 'hr_admin';
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -111,6 +113,59 @@ export default function App() {
     tone: 'success' | 'info' | 'error';
   } | null>(null);
 
+  const loadData = async () => {
+    const data = await apiRequest('/api/bootstrap') as {
+      personnel: PersonnelMember[];
+      records: TrainingRecord[];
+      certificationCatalog: CertificationCatalogItem[];
+      auditLogs: DocumentAuditEntry[];
+      notifications: AppNotification[];
+      policy: StoragePolicyConfig;
+    };
+    setPersonnelList(data.personnel);
+    setRecords(data.records);
+    setCertificationCatalog(data.certificationCatalog);
+    setAuditLogs(data.auditLogs);
+    setNotifications(data.notifications);
+    setPolicy(data.policy);
+  };
+
+  useEffect(() => {
+    void apiRequest('/api/auth/session')
+      .then(async () => {
+        setAuthenticated(true);
+        await loadData();
+      })
+      .catch(() => setAuthenticated(false))
+      .finally(() => setAuthChecking(false));
+  }, []);
+
+  const handleLogin = async (username: string, password: string) => {
+    setAuthError('');
+    try {
+      await apiRequest('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      setAuthenticated(true);
+      await loadData();
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Unable to sign in.');
+      throw error;
+    }
+  };
+
+  const handleLogout = async () => {
+    try { await apiRequest('/api/auth/logout', { method: 'POST' }); } catch { /* Clear local view even if the session expired. */ }
+    setAuthenticated(false);
+    setPersonnelList([]);
+    setRecords([]);
+    setCertificationCatalog([]);
+    setAuditLogs([]);
+    setNotifications([]);
+  };
+
   const showToast = (message: string, tone: 'success' | 'info' | 'error' = 'success') => {
     setToast({ message, tone });
     window.setTimeout(() => {
@@ -118,49 +173,6 @@ export default function App() {
     }, 3600);
   };
 
-  const pushAuditAndNotification = (
-    action: AuditActionType,
-    record: TrainingRecord,
-    doc: PersonnelDocumentRecord,
-    notes?: string,
-    notifyTitle?: string,
-    notifyMessage?: string
-  ) => {
-    const nowIso = new Date().toISOString();
-    const actor = CURRENT_USER_BY_ROLE[currentRole];
-    const newAudit: DocumentAuditEntry = {
-      id: `AUD-${Date.now().toString().slice(-5)}`,
-      document_id: doc.id,
-      personnel_id: record.personnel_id,
-      employee_name: record.employee_name,
-      training_record_id: record.id,
-      training_title: record.training_title,
-      original_filename: doc.original_filename,
-      file_extension: doc.file_extension,
-      file_size: doc.file_size,
-      storage_file_id: doc.storage_file_id,
-      action,
-      actor_name: actor.name,
-      actor_role: currentRole,
-      timestamp: nowIso,
-      notes,
-    };
-    setAuditLogs((prev) => [newAudit, ...prev]);
-
-    if (notifyTitle && notifyMessage) {
-      setNotifications((prev) => [
-        {
-          id: `NTF-${Date.now()}`,
-          title: notifyTitle,
-          message: notifyMessage,
-          timestamp: nowIso,
-          kind: action === 'delete' ? 'warning' : 'success',
-          read: false,
-        },
-        ...prev,
-      ]);
-    }
-  };
 
   const summary = useMemo(() => {
     const total = records.length;
@@ -221,19 +233,7 @@ export default function App() {
     });
   };
 
-  const createNewPersonnelMember = (
-    draft: Omit<PersonnelMember, 'id'>
-  ): PersonnelMember => {
-    const nextNum = 1200 + personnelList.length + 1;
-    const newMember: PersonnelMember = {
-      id: `EMP-${nextNum}`,
-      ...draft,
-    };
-    setPersonnelList((prev) => [newMember, ...prev]);
-    return newMember;
-  };
-
-  const handleUploadSubmit = (payload: {
+  const handleUploadSubmit = async (payload: {
     recordId: string | null;
     personnelId: string;
     newPerson?: Omit<PersonnelMember, 'id'>;
@@ -246,121 +246,43 @@ export default function App() {
     issuingBody?: string;
     notes?: string;
   }) => {
-    const ext = getExtensionFromFilename(payload.file.name) ?? 'PDF';
-    const objectUrl = URL.createObjectURL(payload.file);
-    const nowIso = new Date().toISOString();
-    const actor = CURRENT_USER_BY_ROLE[currentRole];
-
-    let resolvedEmployee = personnelList.find((p) => p.id === payload.personnelId);
-    if (payload.newPerson) {
-      resolvedEmployee = createNewPersonnelMember(payload.newPerson);
+    try {
+      const form = new FormData();
+      form.append('file', payload.file);
+      form.append('payload', JSON.stringify({
+        recordId: payload.recordId,
+        personnelId: payload.personnelId,
+        newPerson: payload.newPerson,
+        certification: payload.certification,
+        completedDate: payload.completedDate,
+        expiryDate: payload.expiryDate,
+        category: payload.category,
+        certificateNumber: payload.certificateNumber,
+        issuingBody: payload.issuingBody,
+        notes: payload.notes,
+      }));
+      await apiRequest('/api/documents/upload', { method: 'POST', body: form });
+      await loadData();
+      setUploadModalState({ isOpen: false, mode: 'upload', recordId: null });
+      showToast(`Uploaded ${payload.file.name} to private storage.`, 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Upload failed.', 'error');
     }
-    if (!resolvedEmployee) return;
-
-    const existingRecord = payload.recordId
-      ? records.find((r) => r.id === payload.recordId) ?? null
-      : null;
-
-    const targetRecordId =
-      existingRecord?.id ??
-      `TRN-2026-${(records.length + 1).toString().padStart(3, '0')}`;
-
-    const isReplacing = Boolean(existingRecord?.document);
-    const nextVersion = existingRecord?.document
-      ? existingRecord.document.version + 1
-      : 1;
-
-    const newDoc: PersonnelDocumentRecord = {
-      id: `DOC-${Date.now().toString().slice(-4)}`,
-      personnel_id: resolvedEmployee.id,
-      training_record_id: targetRecordId,
-      original_filename: payload.file.name,
-      file_extension: ext,
-      category: payload.category,
-      storage_provider: 'sumopod_vps',
-      storage_file_id: buildPrivateStoragePath(
-        resolvedEmployee.id,
-        targetRecordId,
-        payload.file.name
-      ),
-      mime_type: payload.file.type || 'application/octet-stream',
-      file_size: payload.file.size,
-      uploaded_by: actor.name,
-      uploaded_at: nowIso,
-      is_active: true,
-      version: nextVersion,
-      object_url: objectUrl,
-      certificate_number: payload.certificateNumber,
-      issuing_body: payload.issuingBody ?? payload.certification.provider,
-    };
-
-    let finalRecord: TrainingRecord;
-
-    if (existingRecord) {
-      finalRecord = {
-        ...existingRecord,
-        completed_date: payload.completedDate,
-        expiry_date: payload.expiryDate,
-        document: newDoc,
-        previous_versions: existingRecord.document
-          ? [{ ...existingRecord.document, is_active: false }, ...existingRecord.previous_versions]
-          : existingRecord.previous_versions,
-      };
-      setRecords((prev) =>
-        prev.map((rec) => (rec.id === existingRecord.id ? finalRecord : rec))
-      );
-    } else {
-      finalRecord = {
-        id: targetRecordId,
-        personnel_id: resolvedEmployee.id,
-        employee_name: resolvedEmployee.name,
-        employee_role: resolvedEmployee.role,
-        department: resolvedEmployee.department,
-        training_title: payload.certification.title,
-        training_provider: payload.certification.provider,
-        competency_code: payload.certification.competency_code,
-        completed_date: payload.completedDate,
-        expiry_date: payload.expiryDate,
-        document: newDoc,
-        previous_versions: [],
-      };
-      setRecords((prev) => [finalRecord, ...prev]);
-    }
-
-    pushAuditAndNotification(
-      isReplacing ? 'replace' : 'upload',
-      finalRecord,
-      newDoc,
-      payload.notes ??
-        (isReplacing
-          ? `Replaced certificate with ${payload.file.name}`
-          : `Uploaded ${payload.file.name}`),
-      isReplacing ? 'Certificate Replaced' : 'Certificate Uploaded',
-      `${resolvedEmployee.name} (${finalRecord.id}): ${payload.file.name} saved.`
-    );
-
-    setUploadModalState({ isOpen: false, mode: 'upload', recordId: null });
-    showToast(
-      isReplacing
-        ? `Replaced certificate for ${resolvedEmployee.name}.`
-        : `Uploaded ${payload.file.name} for ${resolvedEmployee.name}.`,
-      'success'
-    );
   };
 
-  const handleViewDocument = (record: TrainingRecord) => {
+  const handleViewDocument = async (record: TrainingRecord) => {
     if (!record.document) return;
     if (!canUserPerformAction(currentRole, 'view', record)) {
       showToast('Access denied: You can only view your own training documents.', 'error');
       return;
     }
     setViewerRecordId(record.id);
-    pushAuditAndNotification(
-      'view',
-      record,
-      record.document,
-      'Opened private document preview.'
-    );
+    try {
+      await apiRequest(`/api/audit/view/${encodeURIComponent(record.document.id)}`, { method: 'POST' });
+      await loadData();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Could not open the document.', 'error');
+    }
   };
 
   const handleDownloadDocument = async (record: TrainingRecord) => {
@@ -371,56 +293,26 @@ export default function App() {
     }
 
     const doc = record.document;
-    let downloadUrl = doc.object_url;
-    let shouldRevoke = false;
-    let downloadFilename = doc.original_filename;
-
-    if (!downloadUrl) {
-      if (doc.file_extension === 'DOCX' || doc.file_extension === 'XLSX') {
-        const textSummary = [
-          `Personnel Competency Record: ${record.id}`,
-          `Employee: ${record.employee_name} (${record.personnel_id})`,
-          `Training: ${record.training_title}`,
-          `Document: ${doc.original_filename}`,
-          `Category: ${doc.category}`,
-          `Storage Key: ${doc.storage_file_id}`,
-        ].join('\n');
-        const blob = new Blob([textSummary], { type: 'text/plain;charset=utf-8' });
-        downloadUrl = URL.createObjectURL(blob);
-        downloadFilename = `${doc.original_filename}.txt`;
-        shouldRevoke = true;
-      } else {
-        const pngBlob = await generateSampleCertificateImageBlob(record);
-        if (pngBlob) {
-          downloadUrl = URL.createObjectURL(pngBlob);
-          downloadFilename = doc.original_filename.replace(/\.[^/.]+$/, '') + '.png';
-          shouldRevoke = true;
-        }
-      }
-    }
-
-    if (downloadUrl) {
+    try {
+      const response = await fetch(`/api/documents/${encodeURIComponent(doc.id)}/download`, { credentials: 'same-origin' });
+      if (!response.ok) throw new Error('Document download failed.');
+      const blob = await response.blob();
+      const downloadUrl = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = downloadUrl;
-      link.download = downloadFilename;
+      link.download = doc.original_filename;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      if (shouldRevoke) {
-        window.setTimeout(() => URL.revokeObjectURL(downloadUrl!), 1000);
-      }
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+      await loadData();
+      showToast(`Downloaded ${doc.original_filename}`, 'info');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Download failed.', 'error');
     }
-
-    pushAuditAndNotification(
-      'download',
-      record,
-      doc,
-      `Authenticated download of ${doc.original_filename}.`
-    );
-    showToast(`Downloaded ${doc.original_filename}`, 'info');
   };
 
-  const handleConfirmDelete = (record: TrainingRecord) => {
+  const handleConfirmDelete = async (record: TrainingRecord) => {
     if (!record.document) return;
     if (!canUserPerformAction(currentRole, 'delete', record)) {
       showToast('Access denied: Your role cannot delete certificate documents.', 'error');
@@ -428,36 +320,23 @@ export default function App() {
     }
 
     const deletedDoc = record.document;
-    setRecords((prev) =>
-      prev.map((rec) =>
-        rec.id === record.id
-          ? {
-              ...rec,
-              document: null,
-              previous_versions: [
-                { ...deletedDoc, is_active: false },
-                ...rec.previous_versions,
-              ],
-            }
-          : rec
-      )
-    );
-
-    pushAuditAndNotification(
-      'delete',
-      record,
-      deletedDoc,
-      `Deleted active document ${deletedDoc.original_filename}.`,
-      'Certificate Deleted',
-      `${deletedDoc.original_filename} was removed from ${record.employee_name} (${record.id}).`
-    );
-
-    setDeleteTargetRecord(null);
-    if (viewerRecordId === record.id) {
-      setViewerRecordId(null);
+    try {
+      await apiRequest(`/api/documents/${encodeURIComponent(deletedDoc.id)}`, { method: 'DELETE' });
+      await loadData();
+      setDeleteTargetRecord(null);
+      if (viewerRecordId === record.id) setViewerRecordId(null);
+      showToast(`Deleted ${deletedDoc.original_filename}.`, 'info');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Delete failed.', 'error');
     }
-    showToast(`Deleted ${deletedDoc.original_filename}.`, 'info');
   };
+
+  if (authChecking) {
+    return <div className="min-h-screen flex items-center justify-center bg-[#ECECEC] text-sm text-slate-600">Loading secure workspace…</div>;
+  }
+  if (!authenticated) {
+    return <LoginView onLogin={handleLogin} error={authError} />;
+  }
 
   return (
     <div className="min-h-screen flex bg-[#ECECEC] text-[#282F44]">
@@ -495,6 +374,9 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <button type="button" onClick={handleLogout} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50" aria-label="Sign out">
+              <LogOut className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Sign out</span>
+            </button>
             <button
               type="button"
               onClick={() => setNotificationsOpen(true)}
@@ -535,32 +417,7 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <label
-                    htmlFor="role-preview-select"
-                    className="text-xs font-medium text-slate-600 whitespace-nowrap"
-                  >
-                    Access Role:
-                  </label>
-                  <select
-                    id="role-preview-select"
-                    value={currentRole}
-                    onChange={(e) => {
-                      const nextRole = e.target.value as UserRole;
-                      setCurrentRole(nextRole);
-                      showToast(
-                        `Switched active role to ${CURRENT_USER_BY_ROLE[nextRole].label}`,
-                        'info'
-                      );
-                    }}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-[#282F44] focus:border-[#282F44] focus:outline-none focus:ring-2 focus:ring-[#E6AF2E]/35"
-                  >
-                    <option value="hr_admin">HR & Training Admin (Full Access)</option>
-                    <option value="supervisor">Operations Supervisor (Team)</option>
-                    <option value="employee_self">Employee — Budi Santoso (Own Only)</option>
-                    <option value="auditor">Compliance Auditor (Read Only)</option>
-                  </select>
-                </div>
+                <span className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-[#282F44]">Signed in · HR & Training Admin</span>
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
@@ -905,16 +762,16 @@ export default function App() {
               catalog={certificationCatalog}
               personnel={personnelList}
               currentRole={currentRole}
-              onAddCertification={(item) => {
-                const newItem: CertificationCatalogItem = {
-                  ...item,
-                  id: `CRT-${Date.now().toString().slice(-4)}`,
-                  created_at: new Date().toISOString(),
-                };
-                setCertificationCatalog((prev) => [newItem, ...prev]);
-                showToast(`Added "${newItem.title}" to certification list.`, 'success');
+              onAddCertification={async (item) => {
+                try {
+                  const newItem = await apiRequest('/api/certifications', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(item),
+                  }) as CertificationCatalogItem;
+                  await loadData();
+                  showToast(`Added "${newItem.title}" to certification list.`, 'success');
+                } catch (error) { showToast(error instanceof Error ? error.message : 'Could not save certification.', 'error'); }
               }}
-              onAssignToPersonnel={({
+              onAssignToPersonnel={async ({
                 certification,
                 personnelId,
                 completedDate,
@@ -922,28 +779,12 @@ export default function App() {
               }) => {
                 const employee = personnelList.find((p) => p.id === personnelId);
                 if (!employee) return;
-                const newRecord: TrainingRecord = {
-                  id: `TRN-2026-${(records.length + 1).toString().padStart(3, '0')}`,
-                  personnel_id: employee.id,
-                  employee_name: employee.name,
-                  employee_role: employee.role,
-                  department: employee.department,
-                  training_title: certification.title,
-                  training_provider: certification.provider,
-                  competency_code: certification.competency_code,
-                  completed_date: completedDate,
-                  expiry_date: expiryDate,
-                  document: null,
-                  previous_versions: [],
-                };
-                setRecords((prev) => [newRecord, ...prev]);
-                setActiveSection('training');
-                showToast(
-                  `Assigned ${certification.title} to ${employee.name} (Valid until ${
-                    expiryDate ? formatDisplayDate(expiryDate) : 'Permanent'
-                  }).`,
-                  'success'
-                );
+                try {
+                  await apiRequest('/api/training-records', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ personnelId, certificationId: certification.id, completedDate, expiryDate }) });
+                  await loadData();
+                  setActiveSection('training');
+                  showToast(`Assigned ${certification.title} to ${employee.name} (Valid until ${expiryDate ? formatDisplayDate(expiryDate) : 'Permanent'}).`, 'success');
+                } catch (error) { showToast(error instanceof Error ? error.message : 'Could not assign training.', 'error'); }
               }}
             />
           )}
@@ -960,7 +801,7 @@ export default function App() {
                 setStatusFilter('all');
                 setActiveSection('training');
               }}
-              onAssignMissingTraining={({
+              onAssignMissingTraining={async ({
                 certification,
                 personnelId,
                 completedDate,
@@ -968,25 +809,11 @@ export default function App() {
               }) => {
                 const employee = personnelList.find((p) => p.id === personnelId);
                 if (!employee) return;
-                const newRecord: TrainingRecord = {
-                  id: `TRN-2026-${(records.length + 1).toString().padStart(3, '0')}`,
-                  personnel_id: employee.id,
-                  employee_name: employee.name,
-                  employee_role: employee.role,
-                  department: employee.department,
-                  training_title: certification.title,
-                  training_provider: certification.provider,
-                  competency_code: certification.competency_code,
-                  completed_date: completedDate,
-                  expiry_date: expiryDate,
-                  document: null,
-                  previous_versions: [],
-                };
-                setRecords((prev) => [newRecord, ...prev]);
-                showToast(
-                  `Enrolled ${employee.name} in ${certification.title}.`,
-                  'success'
-                );
+                try {
+                  await apiRequest('/api/training-records', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ personnelId, certificationId: certification.id, completedDate, expiryDate }) });
+                  await loadData();
+                  showToast(`Enrolled ${employee.name} in ${certification.title}.`, 'success');
+                } catch (error) { showToast(error instanceof Error ? error.message : 'Could not assign training.', 'error'); }
               }}
             />
           )}
@@ -997,9 +824,12 @@ export default function App() {
               records={records}
               catalog={certificationCatalog}
               currentRole={currentRole}
-              onAddPersonnel={(draft) => {
-                const created = createNewPersonnelMember(draft);
-                showToast(`Added ${created.name} (${created.id}) to Personnel Directory.`, 'success');
+              onAddPersonnel={async (draft) => {
+                try {
+                  const created = await apiRequest('/api/personnel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) }) as PersonnelMember;
+                  await loadData();
+                  showToast(`Added ${created.name} (${created.id}) to Personnel Directory.`, 'success');
+                } catch (error) { showToast(error instanceof Error ? error.message : 'Could not add personnel.', 'error'); }
               }}
               onInspectEmployeeRecords={(employeeId) => {
                 setEmployeeFilter(employeeId);
@@ -1015,12 +845,12 @@ export default function App() {
             <StoragePolicyView
               policy={policy}
               currentRole={currentRole}
-              onUpdatePolicy={(next) => {
-                setPolicy(next);
-                showToast(
-                  `Updated storage policy (Max size: ${next.maxFileSizeMb} MB).`,
-                  'success'
-                );
+              onUpdatePolicy={async (next) => {
+                try {
+                  await apiRequest('/api/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) });
+                  setPolicy(next);
+                  showToast(`Updated storage policy (Max size: ${next.maxFileSizeMb} MB).`, 'success');
+                } catch (error) { showToast(error instanceof Error ? error.message : 'Could not save policy.', 'error'); }
               }}
             />
           )}
@@ -1102,9 +932,12 @@ export default function App() {
         isOpen={notificationsOpen}
         notifications={notifications}
         onClose={() => setNotificationsOpen(false)}
-        onMarkAllRead={() =>
-          setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
-        }
+        onMarkAllRead={async () => {
+          try {
+            await apiRequest('/api/notifications/read-all', { method: 'POST' });
+            setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+          } catch (error) { showToast(error instanceof Error ? error.message : 'Could not update notifications.', 'error'); }
+        }}
       />
 
       {toast && (

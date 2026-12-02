@@ -1,0 +1,247 @@
+{
+  "personnel": [
+    {
+      "id": "EMP-1042",
+      "name": "Budi Santoso",
+      "role": "Senior Maintenance Technician",
+      "department": "Field Operations",
+      "email": "budi.santoso@company.co.id",
+      "location": "Balikpapan Plant"
+    },
+    {
+      "id": "EMP-1088",
+      "name": "Siti Rahmawati",
+      "role": "QA / QC Lead Engineer",
+      "department": "Quality Assurance",
+      "email": "siti.rahmawati@company.co.id",
+      "location": "Surabaya Hub"
+    },
+    {
+      "id": "EMP-1105",
+      "name": "Agus Pratama",
+      "role": "High Voltage Specialist",
+      "department": "Field Operations",
+      "email": "agus.pratama@company.co.id",
+      "location": "Jakarta Site"
+    },
+    {
+      "id": "EMP-1134",
+      "name": "Dewi Lestari",
+      "role": "HSE Coordinator",
+      "department": "Health & Safety",
+      "email": "dewi.lestari@company.co.id",
+      "location": "Batam Facility"
+    },
+    {
+      "id": "EMP-1179",
+      "name": "Fajar Nugroho",
+      "role": "Welding Inspector",
+      "department": "Quality Assurance",
+      "email": "fajar.nugroho@company.co.id",
+      "location": "Surabaya Hub"
+    }
+  ],
+  "catalog": [
+    {
+      "id": "CRT-001",
+      "competency_code": "HSE-K3-401",
+      "title": "Ahli K3 Umum (General OHS Certification)",
+      "provider": "Kemnaker RI Accredited Center",
+      "default_category": "Professional Certification",
+      "validity_months": 36,
+      "description": "Mandatory occupational health and safety officer licensing.",
+      "created_at": "2025-01-10T08:00:00Z"
+    },
+    {
+      "id": "CRT-002",
+      "competency_code": "QMS-ISO-901",
+      "title": "ISO 9001:2015 Lead Internal Auditor",
+      "provider": "BSI Training Academy",
+      "default_category": "Training Certificate",
+      "validity_months": 36,
+      "description": "Quality management system internal auditing competency.",
+      "created_at": "2025-02-14T09:00:00Z"
+    },
+    {
+      "id": "CRT-003",
+      "competency_code": "ELC-HV-302",
+      "title": "High Voltage Switching & LOTO Assessment",
+      "provider": "PLN Engineering Institute",
+      "default_category": "Technical Competency Assessment",
+      "validity_months": 36,
+      "description": "Lock-out tag-out and medium/high voltage switching authorization.",
+      "created_at": "2024-01-02T08:30:00Z"
+    },
+    {
+      "id": "CRT-004",
+      "competency_code": "HSE-FA-204",
+      "title": "Emergency First Aid & Confined Space Rescue",
+      "provider": "Pertamedika Safety Training",
+      "default_category": "Training Certificate",
+      "validity_months": 24,
+      "description": "Industrial medical first response and confined space entry rescue.",
+      "created_at": "2025-05-19T10:15:00Z"
+    },
+    {
+      "id": "CRT-005",
+      "competency_code": "NDT-WLD-508",
+      "title": "ASME Section IX Welding Inspection Practice",
+      "provider": "TWI Southeast Asia",
+      "default_category": "Training Certificate",
+      "validity_months": 36,
+      "description": "Non-destructive testing and welding qualification review.",
+      "created_at": "2025-07-08T11:00:00Z"
+    },
+    {
+      "id": "CRT-006",
+      "competency_code": "MNT-VIB-215",
+      "title": "Predictive Vibration & Rotating Equipment Diagnostics",
+      "provider": "Mobius Institute Partner",
+      "default_category": "Training Attendance Evidence",
+      "validity_months": null,
+      "description": "Condition monitoring workshop with permanent attendance record.",
+      "created_at": "2026-08-12T13:20:00Z"
+    }
+  ],
+  "training": [
+    {
+      "id": "TRN-2026-001",
+      "personnel_id": "EMP-1042",
+      "employee_name": "Budi Santoso",
+      "employee_role": "Senior Maintenance Technician",
+      "department": "Field Operations",
+      "training_title": "Ahli K3 Umum (General OHS Certification)",
+      "training_provider": "Kemnaker RI Accredited Center",
+      "competency_code": "HSE-K3-401",
+      "completed_date": "2025-11-18T00:00:00Z",
+      "expiry_date": "2028-11-18T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-002",
+      "personnel_id": "EMP-1088",
+      "employee_name": "Siti Rahmawati",
+      "employee_role": "QA / QC Lead Engineer",
+      "department": "Quality Assurance",
+      "training_title": "ISO 9001:2015 Lead Internal Auditor",
+      "training_provider": "BSI Training Academy",
+      "competency_code": "QMS-ISO-901",
+      "completed_date": "2026-02-10T00:00:00Z",
+      "expiry_date": "2029-02-10T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-003",
+      "personnel_id": "EMP-1105",
+      "employee_name": "Agus Pratama",
+      "employee_role": "High Voltage Specialist",
+      "department": "Field Operations",
+      "training_title": "High Voltage Switching & LOTO Assessment",
+      "training_provider": "PLN Engineering Institute",
+      "competency_code": "ELC-HV-302",
+      "completed_date": "2024-01-05T00:00:00Z",
+      "expiry_date": "2027-01-02T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-004",
+      "personnel_id": "EMP-1134",
+      "employee_name": "Dewi Lestari",
+      "employee_role": "HSE Coordinator",
+      "department": "Health & Safety",
+      "training_title": "Emergency First Aid & Confined Space Rescue",
+      "training_provider": "Pertamedika Safety Training",
+      "competency_code": "HSE-FA-204",
+      "completed_date": "2026-10-14T00:00:00Z",
+      "expiry_date": "2028-10-14T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-005",
+      "personnel_id": "EMP-1179",
+      "employee_name": "Fajar Nugroho",
+      "employee_role": "Welding Inspector",
+      "department": "Quality Assurance",
+      "training_title": "ASME Section IX Welding Inspection Practice",
+      "training_provider": "TWI Southeast Asia",
+      "competency_code": "NDT-WLD-508",
+      "completed_date": "2026-06-22T00:00:00Z",
+      "expiry_date": "2029-06-22T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-006",
+      "personnel_id": "EMP-1042",
+      "employee_name": "Budi Santoso",
+      "employee_role": "Senior Maintenance Technician",
+      "department": "Field Operations",
+      "training_title": "Predictive Vibration & Rotating Equipment Diagnostics",
+      "training_provider": "Mobius Institute Partner",
+      "competency_code": "MNT-VIB-215",
+      "completed_date": "2026-09-04T00:00:00Z",
+      "expiry_date": null,
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-007",
+      "personnel_id": "EMP-1134",
+      "employee_name": "Dewi Lestari",
+      "employee_role": "HSE Coordinator",
+      "department": "Health & Safety",
+      "training_title": "Ahli K3 Umum (General OHS Certification)",
+      "training_provider": "Kemnaker RI Accredited Center",
+      "competency_code": "HSE-K3-401",
+      "completed_date": "2026-01-12T00:00:00Z",
+      "expiry_date": "2029-01-12T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-008",
+      "personnel_id": "EMP-1105",
+      "employee_name": "Agus Pratama",
+      "employee_role": "High Voltage Specialist",
+      "department": "Field Operations",
+      "training_title": "Emergency First Aid & Confined Space Rescue",
+      "training_provider": "Pertamedika Safety Training",
+      "competency_code": "HSE-FA-204",
+      "completed_date": "2026-08-19T00:00:00Z",
+      "expiry_date": "2028-08-19T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    },
+    {
+      "id": "TRN-2026-009",
+      "personnel_id": "EMP-1179",
+      "employee_name": "Fajar Nugroho",
+      "employee_role": "Welding Inspector",
+      "department": "Quality Assurance",
+      "training_title": "ISO 9001:2015 Lead Internal Auditor",
+      "training_provider": "BSI Training Academy",
+      "competency_code": "QMS-ISO-901",
+      "completed_date": "2026-03-04T00:00:00Z",
+      "expiry_date": "2029-03-04T00:00:00Z",
+      "document": null,
+      "previous_versions": []
+    }
+  ],
+  "policy": {
+    "maxFileSizeMb": 10,
+    "allowedExtensions": [
+      "PDF",
+      "JPG",
+      "JPEG",
+      "PNG",
+      "DOCX",
+      "XLSX"
+    ],
+    "requireCategorySelection": true,
+    "privatePathTemplate": "/personnel/{employee_id}/training/{training_record_id}/{unique_filename}"
+  }
+}

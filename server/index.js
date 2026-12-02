@@ -1,0 +1,576 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import cookieParser from 'cookie-parser';
+import multer from 'multer';
+import pg from 'pg';
+import {
+  S3Client,
+  CreateBucketCommand,
+  HeadBucketCommand,
+  PutObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+} from '@aws-sdk/client-s3';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 3000);
+const COOKIE_NAME = 'competency_session';
+const SESSION_TTL_SECONDS = 8 * 60 * 60;
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const app = express();
+const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : undefined,
+  max: 10,
+  idleTimeoutMillis: 30_000,
+});
+
+const s3 = new S3Client({
+  region: process.env.RUSTFS_REGION || 'us-east-1',
+  endpoint: process.env.RUSTFS_ENDPOINT,
+  forcePathStyle: true,
+  credentials: {
+    accessKeyId: process.env.RUSTFS_ACCESS_KEY || '',
+    secretAccessKey: process.env.RUSTFS_SECRET_KEY || '',
+  },
+});
+const bucket = process.env.RUSTFS_BUCKET || 'competency-monitoring-media';
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
+});
+
+const supportedExtensions = new Set(['pdf', 'jpg', 'jpeg', 'png', 'docx', 'xlsx']);
+const loginAttempts = new Map();
+
+function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest();
+}
+
+function signSession(payload) {
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', process.env.SESSION_SECRET)
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${signature}`;
+}
+
+function readSession(token) {
+  if (!token || typeof token !== 'string') return null;
+  const [encoded, signature] = token.split('.');
+  if (!encoded || !signature) return null;
+  const expected = crypto
+    .createHmac('sha256', process.env.SESSION_SECRET)
+    .update(encoded)
+    .digest();
+  let supplied;
+  try {
+    supplied = Buffer.from(signature, 'base64url');
+  } catch {
+    return null;
+  }
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    return payload.exp > Date.now() ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+function requireAuth(req, res, next) {
+  const session = readSession(req.cookies[COOKIE_NAME]);
+  if (!session) return res.status(401).json({ error: 'Authentication required.' });
+  req.user = session;
+  next();
+}
+
+function requireAdminSetup() {
+  const values = [
+    'DATABASE_URL',
+    'RUSTFS_ENDPOINT',
+    'RUSTFS_ACCESS_KEY',
+    'RUSTFS_SECRET_KEY',
+    'APP_LOGIN_USERNAME',
+    'APP_LOGIN_PASSWORD',
+    'SESSION_SECRET',
+  ];
+  const missing = values.filter((key) => !process.env[key]);
+  if (missing.length) throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
+}
+
+async function ensureSchema() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS personnel (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS certifications (
+      id TEXT PRIMARY KEY,
+      data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS training_records (
+      id TEXT PRIMARY KEY,
+      personnel_id TEXT NOT NULL REFERENCES personnel(id),
+      certification_id TEXT NOT NULL REFERENCES certifications(id),
+      data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS documents (
+      id TEXT PRIMARY KEY,
+      training_record_id TEXT NOT NULL REFERENCES training_records(id),
+      s3_key TEXT NOT NULL,
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      deleted_at TIMESTAMPTZ,
+      data JSONB NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS one_active_document_per_record
+      ON documents(training_record_id) WHERE is_active = TRUE;
+    CREATE TABLE IF NOT EXISTS audit_entries (
+      id TEXT PRIMARY KEY,
+      timestamp TIMESTAMPTZ NOT NULL,
+      data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS notifications (
+      id TEXT PRIMARY KEY,
+      timestamp TIMESTAMPTZ NOT NULL,
+      data JSONB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL
+    );
+  `);
+}
+
+async function seedInitialData() {
+  const { rows } = await pool.query('SELECT count(*)::int AS count FROM personnel');
+  if (rows[0].count > 0) return;
+  const seed = JSON.parse(await fs.readFile(path.join(__dirname, 'seed-data.json'), 'utf8'));
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const person of seed.personnel) {
+      await client.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
+    }
+    for (const cert of seed.catalog) {
+      await client.query('INSERT INTO certifications (id,data) VALUES ($1,$2)', [cert.id, cert]);
+    }
+    for (const record of seed.training) {
+      const cert = seed.catalog.find((item) => item.competency_code === record.competency_code);
+      if (!cert || !seed.personnel.some((person) => person.id === record.personnel_id)) continue;
+      await client.query(
+        'INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4)',
+        [record.id, record.personnel_id, cert.id, record],
+      );
+    }
+    await client.query(
+      'INSERT INTO app_settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO NOTHING',
+      ['storage_policy', seed.policy],
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function ensureBucket() {
+  try {
+    await s3.send(new HeadBucketCommand({ Bucket: bucket }));
+  } catch (error) {
+    const status = error?.$metadata?.httpStatusCode;
+    if (status !== 404 && error?.name !== 'NotFound' && error?.name !== 'NoSuchBucket') throw error;
+    await s3.send(new CreateBucketCommand({ Bucket: bucket }));
+  }
+}
+
+async function getBootstrap() {
+  const [peopleResult, catalogResult, recordsResult, docsResult, auditResult, notificationResult, settingResult] =
+    await Promise.all([
+      pool.query('SELECT data FROM personnel ORDER BY id'),
+      pool.query('SELECT data FROM certifications ORDER BY id'),
+      pool.query('SELECT id, personnel_id, certification_id, data FROM training_records ORDER BY id DESC'),
+      pool.query('SELECT id, training_record_id, data, is_active, deleted_at FROM documents ORDER BY created_at DESC'),
+      pool.query('SELECT data FROM audit_entries ORDER BY timestamp DESC LIMIT 1000'),
+      pool.query('SELECT data FROM notifications ORDER BY timestamp DESC LIMIT 500'),
+      pool.query("SELECT value FROM app_settings WHERE key='storage_policy'"),
+    ]);
+  const personnel = peopleResult.rows.map((row) => row.data);
+  const certs = new Map(catalogResult.rows.map((row) => [row.data.id, row.data]));
+  const people = new Map(personnel.map((person) => [person.id, person]));
+  const documentsByRecord = new Map();
+  for (const row of docsResult.rows) {
+    const list = documentsByRecord.get(row.training_record_id) || [];
+    list.push({ ...row.data, deleted_at: row.deleted_at });
+    documentsByRecord.set(row.training_record_id, list);
+  }
+  const trainingRecords = recordsResult.rows.map((row) => {
+    const person = people.get(row.personnel_id);
+    const cert = certs.get(row.certification_id);
+    const versions = (documentsByRecord.get(row.id) || []).filter((doc) => !doc.deleted_at);
+    const active = versions.find((doc) => doc.is_active) || null;
+    const clean = (doc) => {
+      if (!doc) return null;
+      const { is_active, deleted_at, ...record } = doc;
+      return record;
+    };
+    return {
+      ...row.data,
+      employee_name: person?.name || row.data.employee_name,
+      employee_role: person?.role || row.data.employee_role,
+      department: person?.department || row.data.department,
+      training_title: cert?.title || row.data.training_title,
+      training_provider: cert?.provider || row.data.training_provider,
+      competency_code: cert?.competency_code || row.data.competency_code,
+      document: clean(active),
+      previous_versions: versions.filter((doc) => !doc.is_active).map(clean),
+    };
+  });
+  return {
+    personnel,
+    records: trainingRecords,
+    certificationCatalog: [...certs.values()],
+    auditLogs: auditResult.rows.map((row) => row.data),
+    notifications: notificationResult.rows.map((row) => row.data),
+    policy: settingResult.rows[0]?.value || {
+      maxFileSizeMb: 10,
+      allowedExtensions: ['PDF', 'JPG', 'JPEG', 'PNG', 'DOCX', 'XLSX'],
+      requireCategorySelection: true,
+      privatePathTemplate: '/personnel/{employee_id}/training/{training_record_id}/{unique_filename}',
+    },
+  };
+}
+
+function makeAudit({ action, record, document, notes }) {
+  const actorName = process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin';
+  const audit = {
+    id: `AUD-${crypto.randomUUID()}`,
+    document_id: document.id,
+    personnel_id: record.personnel_id,
+    employee_name: record.employee_name,
+    training_record_id: record.id,
+    training_title: record.training_title,
+    original_filename: document.original_filename,
+    file_extension: document.file_extension,
+    file_size: document.file_size,
+    storage_file_id: document.storage_file_id,
+    action,
+    actor_name: actorName,
+    actor_role: 'hr_admin',
+    timestamp: new Date().toISOString(),
+    notes,
+  };
+  return audit;
+}
+
+async function addAudit(entry) {
+  await pool.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [
+    entry.id,
+    entry.timestamp,
+    entry,
+  ]);
+}
+
+async function addNotification(title, message, kind = 'success') {
+  const notification = {
+    id: `NTF-${crypto.randomUUID()}`,
+    title,
+    message,
+    timestamp: new Date().toISOString(),
+    kind,
+    read: false,
+  };
+  await pool.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [
+    notification.id,
+    notification.timestamp,
+    notification,
+  ]);
+}
+
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
+app.use(cookieParser());
+
+app.get('/api/health', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    return res.json({ status: 'ok' });
+  } catch {
+    return res.status(503).json({ status: 'unavailable' });
+  }
+});
+
+app.get('/api/auth/session', (req, res) => {
+  const session = readSession(req.cookies[COOKIE_NAME]);
+  return session ? res.json({ authenticated: true, name: session.name }) : res.status(401).json({ authenticated: false });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const now = Date.now();
+  const key = req.ip || 'unknown';
+  const attempts = (loginAttempts.get(key) || []).filter((timestamp) => now - timestamp < 15 * 60_000);
+  if (attempts.length >= 10) return res.status(429).json({ error: 'Too many login attempts. Try again later.' });
+  const username = String(req.body?.username || '');
+  const password = String(req.body?.password || '');
+  const validUser = crypto.timingSafeEqual(sha256(username), sha256(process.env.APP_LOGIN_USERNAME));
+  const validPassword = crypto.timingSafeEqual(sha256(password), sha256(process.env.APP_LOGIN_PASSWORD));
+  if (!validUser || !validPassword) {
+    loginAttempts.set(key, [...attempts, now]);
+    return res.status(401).json({ error: 'Username or password is incorrect.' });
+  }
+  loginAttempts.delete(key);
+  const token = signSession({
+    name: process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin',
+    exp: Date.now() + SESSION_TTL_SECONDS * 1000,
+  });
+  res.cookie(COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: process.env.COOKIE_SECURE === 'true',
+    sameSite: 'strict',
+    path: '/',
+    maxAge: SESSION_TTL_SECONDS * 1000,
+  });
+  return res.json({ authenticated: true, name: process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin' });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.clearCookie(COOKIE_NAME, { httpOnly: true, sameSite: 'strict', path: '/' });
+  res.status(204).end();
+});
+
+app.use('/api', requireAuth);
+
+app.get('/api/bootstrap', async (_req, res, next) => {
+  try {
+    res.json(await getBootstrap());
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/personnel', async (req, res, next) => {
+  try {
+    const { name, role, department, email, location } = req.body || {};
+    if (!name?.trim() || !role?.trim()) return res.status(400).json({ error: 'Name and role are required.' });
+    const { rows } = await pool.query("SELECT COALESCE(MAX((substring(id from 5))::int), 1200) + 1 AS next_id FROM personnel WHERE id ~ '^EMP-[0-9]+$'");
+    const person = { id: `EMP-${rows[0].next_id}`, name: name.trim(), role: role.trim(), department: department?.trim() || 'Field Operations', email: email?.trim() || '', location: location?.trim() || 'Jakarta Site' };
+    await pool.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
+    res.status(201).json(person);
+  } catch (error) { next(error); }
+});
+
+app.post('/api/certifications', async (req, res, next) => {
+  try {
+    const { competency_code, title, provider, default_category, validity_months, description } = req.body || {};
+    if (!competency_code?.trim() || !title?.trim() || !provider?.trim()) return res.status(400).json({ error: 'Code, title and provider are required.' });
+    const item = { id: `CRT-${crypto.randomUUID()}`, competency_code: competency_code.trim(), title: title.trim(), provider: provider.trim(), default_category, validity_months: validity_months ?? null, description: description || '', created_at: new Date().toISOString() };
+    await pool.query('INSERT INTO certifications (id,data) VALUES ($1,$2)', [item.id, item]);
+    res.status(201).json(item);
+  } catch (error) { next(error); }
+});
+
+app.post('/api/training-records', async (req, res, next) => {
+  try {
+    const { personnelId, certificationId, completedDate, expiryDate } = req.body || {};
+    const [personResult, certResult] = await Promise.all([
+      pool.query('SELECT data FROM personnel WHERE id=$1', [personnelId]),
+      pool.query('SELECT data FROM certifications WHERE id=$1', [certificationId]),
+    ]);
+    const person = personResult.rows[0]?.data;
+    const cert = certResult.rows[0]?.data;
+    if (!person || !cert) return res.status(400).json({ error: 'Personnel or certification was not found.' });
+    const id = `TRN-${new Date().getUTCFullYear()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+    const record = { id, personnel_id: person.id, employee_name: person.name, employee_role: person.role, department: person.department, training_title: cert.title, training_provider: cert.provider, competency_code: cert.competency_code, completed_date: completedDate, expiry_date: expiryDate || null, document: null, previous_versions: [] };
+    await pool.query('INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4)', [id, person.id, cert.id, record]);
+    res.status(201).json(record);
+  } catch (error) { next(error); }
+});
+
+app.put('/api/policy', async (req, res, next) => {
+  try {
+    const policy = req.body || {};
+    if (!Number.isFinite(policy.maxFileSizeMb) || policy.maxFileSizeMb < 1 || policy.maxFileSizeMb > 100 || !Array.isArray(policy.allowedExtensions) || policy.allowedExtensions.length === 0) {
+      return res.status(400).json({ error: 'Invalid storage policy.' });
+    }
+    await pool.query("INSERT INTO app_settings (key,value) VALUES ('storage_policy',$1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", [policy]);
+    res.json(policy);
+  } catch (error) { next(error); }
+});
+
+app.post('/api/notifications/read-all', async (_req, res, next) => {
+  try {
+    await pool.query("UPDATE notifications SET data=jsonb_set(data,'{read}','true'::jsonb)");
+    res.status(204).end();
+  } catch (error) { next(error); }
+});
+
+app.post('/api/audit/view/:documentId', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT d.data, r.data AS record_data FROM documents d JOIN training_records r ON r.id=d.training_record_id WHERE d.id=$1 AND d.is_active=TRUE AND d.deleted_at IS NULL', [req.params.documentId]);
+    if (!rows.length) return res.status(404).json({ error: 'Document not found.' });
+    await addAudit(makeAudit({ action: 'view', document: rows[0].data, record: rows[0].record_data, notes: 'Opened private document preview.' }));
+    res.status(204).end();
+  } catch (error) { next(error); }
+});
+
+app.post('/api/documents/upload', upload.single('file'), async (req, res, next) => {
+  let uploadedKey;
+  try {
+    if (!req.file) return res.status(400).json({ error: 'A file is required.' });
+    const payload = JSON.parse(req.body.payload || '{}');
+    const extension = path.extname(req.file.originalname).slice(1).toLowerCase();
+    if (!supportedExtensions.has(extension)) return res.status(400).json({ error: 'Unsupported file format.' });
+    const policyResult = await pool.query("SELECT value FROM app_settings WHERE key='storage_policy'");
+    const policy = policyResult.rows[0]?.value || { maxFileSizeMb: 10, allowedExtensions: [...supportedExtensions].map((ext) => ext.toUpperCase()) };
+    if (!policy.allowedExtensions.includes(extension.toUpperCase())) return res.status(400).json({ error: 'File format is disabled by storage policy.' });
+    if (req.file.size > policy.maxFileSizeMb * 1024 * 1024) return res.status(413).json({ error: 'File exceeds the configured upload limit.' });
+
+    let person;
+    if (payload.newPerson) {
+      const result = await pool.query("SELECT COALESCE(MAX((substring(id from 5))::int), 1200) + 1 AS next_id FROM personnel WHERE id ~ '^EMP-[0-9]+$'");
+      person = { id: `EMP-${result.rows[0].next_id}`, ...payload.newPerson };
+      await pool.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
+    } else {
+      const personResult = await pool.query('SELECT data FROM personnel WHERE id=$1', [payload.personnelId]);
+      person = personResult.rows[0]?.data;
+    }
+    if (!person) return res.status(400).json({ error: 'Personnel was not found.' });
+
+    let recordResult;
+    if (payload.recordId) recordResult = await pool.query('SELECT id,personnel_id,certification_id,data FROM training_records WHERE id=$1', [payload.recordId]);
+    let record;
+    let certification;
+    if (recordResult?.rows.length) {
+      record = recordResult.rows[0].data;
+      const certResult = await pool.query('SELECT data FROM certifications WHERE id=$1', [recordResult.rows[0].certification_id]);
+      certification = certResult.rows[0]?.data;
+      if (recordResult.rows[0].personnel_id !== person.id) return res.status(400).json({ error: 'Personnel does not match the selected training record.' });
+    } else {
+      certification = payload.certification;
+      const certResult = certification?.id ? await pool.query('SELECT data FROM certifications WHERE id=$1', [certification.id]) : { rows: [] };
+      certification = certResult.rows[0]?.data;
+      if (!certification) return res.status(400).json({ error: 'Certification was not found.' });
+      const id = `TRN-${new Date().getUTCFullYear()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      record = { id, personnel_id: person.id, employee_name: person.name, employee_role: person.role, department: person.department, training_title: certification.title, training_provider: certification.provider, competency_code: certification.competency_code, completed_date: payload.completedDate, expiry_date: payload.expiryDate || null, document: null, previous_versions: [] };
+      await pool.query('INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4)', [id, person.id, certification.id, record]);
+    }
+
+    const oldResult = await pool.query('SELECT id,s3_key,data FROM documents WHERE training_record_id=$1 AND is_active=TRUE', [record.id]);
+    const prior = oldResult.rows[0];
+    const docId = `DOC-${crypto.randomUUID()}`;
+    const safeName = req.file.originalname.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(-120) || 'document';
+    uploadedKey = `personnel/${person.id}/training/${record.id}/${crypto.randomUUID()}-${safeName}`;
+    await s3.send(new PutObjectCommand({ Bucket: bucket, Key: uploadedKey, Body: req.file.buffer, ContentType: req.file.mimetype || 'application/octet-stream', Metadata: { 'document-id': docId, 'personnel-id': person.id, 'training-record-id': record.id } }));
+
+    const document = { id: docId, personnel_id: person.id, training_record_id: record.id, original_filename: req.file.originalname, file_extension: extension.toUpperCase(), category: payload.category, storage_provider: 'rustfs', storage_file_id: uploadedKey, mime_type: req.file.mimetype || 'application/octet-stream', file_size: req.file.size, uploaded_by: process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin', uploaded_at: new Date().toISOString(), is_active: true, version: (prior?.data?.version || 0) + 1, object_url: `/api/documents/${docId}/content`, certificate_number: payload.certificateNumber || undefined, issuing_body: payload.issuingBody || certification.provider };
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (prior) await client.query('UPDATE documents SET is_active=FALSE WHERE id=$1', [prior.id]);
+      await client.query('INSERT INTO documents (id,training_record_id,s3_key,is_active,data) VALUES ($1,$2,$3,TRUE,$4)', [docId, record.id, uploadedKey, document]);
+      record = { ...record, completed_date: payload.completedDate || record.completed_date, expiry_date: payload.expiryDate || record.expiry_date };
+      await client.query('UPDATE training_records SET data=$2 WHERE id=$1', [record.id, record]);
+      const audit = makeAudit({ action: prior ? 'replace' : 'upload', document, record, notes: payload.notes || `${prior ? 'Replaced with' : 'Uploaded'} ${req.file.originalname}` });
+      await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
+      const notification = { id:`NTF-${crypto.randomUUID()}`, title: prior ? 'Certificate Replaced' : 'Certificate Uploaded', message:`${person.name} (${record.id}): ${req.file.originalname} saved.`, timestamp:new Date().toISOString(), kind:'success', read:false };
+      await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally { client.release(); }
+    return res.status(201).json({ recordId: record.id, document });
+  } catch (error) {
+    if (uploadedKey) {
+      try { await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: uploadedKey })); } catch { /* Keep the original failure. */ }
+    }
+    next(error);
+  }
+});
+
+app.get('/api/documents/:documentId/content', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT s3_key,data FROM documents WHERE id=$1 AND deleted_at IS NULL', [req.params.documentId]);
+    if (!rows.length) return res.status(404).send('Document not found.');
+    const object = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: rows[0].s3_key }));
+    res.setHeader('Content-Type', rows[0].data.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Length', String(rows[0].data.file_size));
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(rows[0].data.original_filename)}`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    object.Body.pipe(res);
+  } catch (error) { next(error); }
+});
+
+app.get('/api/documents/:documentId/download', async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT d.s3_key,d.data,r.data AS record_data FROM documents d JOIN training_records r ON r.id=d.training_record_id WHERE d.id=$1 AND d.deleted_at IS NULL', [req.params.documentId]);
+    if (!rows.length) return res.status(404).json({ error: 'Document not found.' });
+    const { s3_key: key, data: document, record_data: record } = rows[0];
+    const object = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    await addAudit(makeAudit({ action: 'download', document, record, notes: `Downloaded ${document.original_filename}.` }));
+    res.setHeader('Content-Type', document.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(document.original_filename)}`);
+    object.Body.pipe(res);
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/documents/:documentId', async (req, res, next) => {
+  try {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query('SELECT d.s3_key,d.data,r.id,r.data AS record_data FROM documents d JOIN training_records r ON r.id=d.training_record_id WHERE d.id=$1 AND d.is_active=TRUE AND d.deleted_at IS NULL FOR UPDATE OF d,r', [req.params.documentId]);
+      if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Document not found.' }); }
+      const item = rows[0];
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: item.s3_key }));
+      await client.query('UPDATE documents SET is_active=FALSE,deleted_at=now() WHERE id=$1', [req.params.documentId]);
+      const audit = makeAudit({ action: 'delete', document: item.data, record: item.record_data, notes: `Deleted ${item.data.original_filename} from private storage.` });
+      await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
+      const notification = { id:`NTF-${crypto.randomUUID()}`, title:'Certificate Deleted', message:`${item.data.original_filename} was removed from ${item.record_data.employee_name} (${item.record_data.id}).`, timestamp:new Date().toISOString(), kind:'warning', read:false };
+      await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
+      await client.query('COMMIT');
+    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    finally { client.release(); }
+    res.status(204).end();
+  } catch (error) { next(error); }
+});
+
+app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
+
+app.use(express.static(path.join(__dirname, '../dist'), { index: false, maxAge: '1h' }));
+app.get('*', (_req, res) => res.sendFile(path.join(__dirname, '../dist/index.html')));
+
+app.use((error, _req, res, _next) => {
+  const message = error?.message || 'Internal server error.';
+  console.error('Request failed:', message);
+  if (res.headersSent) return;
+  if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ error: 'File exceeds the upload limit.' });
+  }
+  res.status(500).json({ error: 'The request could not be completed.' });
+});
+
+async function start() {
+  requireAdminSetup();
+  await pool.query('SELECT 1');
+  await ensureSchema();
+  await seedInitialData();
+  await ensureBucket();
+  app.listen(PORT, '0.0.0.0', () => console.log(`Competency Monitoring listening on ${PORT}`));
+}
+
+start().catch((error) => {
+  console.error('Startup failed:', error?.message || error);
+  process.exit(1);
+});
+import 'dotenv/config';
