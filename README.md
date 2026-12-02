@@ -27,7 +27,7 @@ Pushes to `main` should trigger deployments after its GitHub provider is connect
 
 The service runs the React app and an authenticated Express API in one container. PostgreSQL stores personnel, certifications, training records, user accounts, policy, notifications, and audit metadata. Private uploads are stored in the S3-compatible RustFS bucket `competency-monitoring-media` and streamed through authenticated API routes.
 
-Admins can add application accounts from **User Management**. Account passwords are stored as scrypt hashes. Admins can delete an individual training record or a personnel entry; attached RustFS files are removed and audit history is retained. Both actions require an in-app confirmation.
+Admins can add application accounts from **User Management** with a password of at least 4 characters. Account passwords are stored as scrypt hashes. Admins can delete an individual training record or a personnel entry; attached RustFS files are removed and audit history is retained. Both actions require an in-app confirmation.
 
 Dokploy provisions the PostgreSQL resource in the `production` environment and injects its connection string, RustFS endpoint and credentials, and generated admin login into the application's environment. The local `.env.dokploy` file contains deployment credentials and is ignored by Git; never commit it. `.env.example` contains placeholders for local development only.
 

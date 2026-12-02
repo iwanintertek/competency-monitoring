@@ -53,8 +53,8 @@ export function UserManagementView({ users, onAddUser }: UserManagementViewProps
         </label>
         <label className="text-xs font-medium text-slate-700">
           Initial password
-          <input required minLength={12} autoComplete="new-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-normal" />
-          <span className="mt-1 block font-normal text-slate-500">At least 12 characters.</span>
+          <input required minLength={4} autoComplete="new-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-normal" />
+          <span className="mt-1 block font-normal text-slate-500">At least 4 characters.</span>
         </label>
         <label className="text-xs font-medium text-slate-700">
           Role

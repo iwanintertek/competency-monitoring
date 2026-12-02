@@ -415,7 +415,7 @@ app.post('/api/users', requireAdmin, async (req, res, next) => {
     const role = String(req.body?.role || '');
     if (!/^[a-z0-9._-]{3,64}$/.test(username)) return res.status(400).json({ error: 'Username must be 3–64 characters using letters, numbers, dots, underscores, or hyphens.' });
     if (!name || name.length > 120) return res.status(400).json({ error: 'A name of up to 120 characters is required.' });
-    if (password.length < 12 || password.length > 256) return res.status(400).json({ error: 'Password must be between 12 and 256 characters.' });
+    if (password.length < 4 || password.length > 256) return res.status(400).json({ error: 'Password must be between 4 and 256 characters.' });
     if (!['hr_admin','supervisor','employee_self','auditor'].includes(role)) return res.status(400).json({ error: 'Select a valid role.' });
     const id = crypto.randomUUID();
     const { rows } = await pool.query(
