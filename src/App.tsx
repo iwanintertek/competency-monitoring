@@ -817,6 +817,7 @@ export default function App() {
             <CertificationCatalogView
               catalog={certificationCatalog}
               personnel={personnelList}
+              records={records}
               currentRole={currentRole}
               onAddCertification={async (item) => {
                 try {
@@ -826,6 +827,13 @@ export default function App() {
                   await loadData();
                   showToast(`Added "${newItem.title}" to certification list.`, 'success');
                 } catch (error) { showToast(error instanceof Error ? error.message : 'Could not save certification.', 'error'); }
+              }}
+              onDeleteCertification={async (item) => {
+                try {
+                  await apiRequest(`/api/certifications/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+                  await loadData();
+                  showToast(`Deleted "${item.title}" and its linked records.`, 'success');
+                } catch (error) { throw error instanceof Error ? error : new Error('Could not delete certification.'); }
               }}
               onAssignToPersonnel={async ({
                 certification,

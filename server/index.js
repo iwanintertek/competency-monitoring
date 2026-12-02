@@ -459,6 +459,38 @@ app.post('/api/certifications', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+app.delete('/api/certifications/:certificationId', requireAdmin, async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const certResult = await client.query('SELECT id,data FROM certifications WHERE id=$1 FOR UPDATE', [req.params.certificationId]);
+    if (!certResult.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Certification was not found.' }); }
+    const recordResult = await client.query('SELECT id,data FROM training_records WHERE certification_id=$1 FOR UPDATE', [req.params.certificationId]);
+    const recordById = new Map(recordResult.rows.map((row) => [row.id, row.data]));
+    const recordIds = [...recordById.keys()];
+    if (recordIds.length) {
+      const documents = await client.query('SELECT id,training_record_id,s3_key,data FROM documents WHERE training_record_id=ANY($1::text[]) AND deleted_at IS NULL FOR UPDATE', [recordIds]);
+      for (const document of documents.rows) {
+        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: document.s3_key }));
+        const record = recordById.get(document.training_record_id);
+        const audit = makeAudit({ action: 'delete', document: document.data, record, notes: `Deleted with certification ${req.params.certificationId}.`, actor: req.user });
+        await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
+      }
+      await client.query('DELETE FROM documents WHERE training_record_id=ANY($1::text[])', [recordIds]);
+      await client.query('DELETE FROM training_records WHERE certification_id=$1', [req.params.certificationId]);
+    }
+    await client.query('DELETE FROM certifications WHERE id=$1', [req.params.certificationId]);
+    const cert = certResult.rows[0].data;
+    const notification = { id:`NTF-${crypto.randomUUID()}`, title:'Certification Deleted', message:`${cert.title} (${cert.competency_code}) and ${recordIds.length} linked record(s) were deleted.`, timestamp:new Date().toISOString(), kind:'warning', read:false };
+    await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
+    await client.query('COMMIT');
+    res.status(204).end();
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    next(error);
+  } finally { client.release(); }
+});
+
 app.post('/api/training-records', async (req, res, next) => {
   try {
     const { personnelId, certificationId, completedDate, expiryDate } = req.body || {};
