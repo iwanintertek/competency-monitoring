@@ -25,10 +25,12 @@ import { LoginView } from './components/LoginView';
 import { StoragePolicyView } from './components/StoragePolicyView';
 import { TrainingParticipantsView } from './components/TrainingParticipantsView';
 import { UploadHistoryView } from './components/UploadHistoryView';
+import { UserManagementView } from './components/UserManagementView';
 import { UploadReplaceModal } from './components/UploadReplaceModal';
 import { INITIAL_STORAGE_POLICY } from './data/mockTrainingData';
 import {
   AppNotification,
+  AppUser,
   CertificationCatalogItem,
   DocumentAuditEntry,
   DocumentCategory,
@@ -73,10 +75,12 @@ const SECTION_BREADCRUMBS: Record<NavSection, string> = {
   personnel: 'Personnel Directory',
   history: 'Upload History',
   policy: 'Storage & Access Policy',
+  users: 'User Management',
 };
 
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
+  const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [authError, setAuthError] = useState('');
   const [activeSection, setActiveSection] = useState<NavSection>('training');
@@ -90,7 +94,8 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState<DocumentAuditEntry[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [policy, setPolicy] = useState<StoragePolicyConfig>(INITIAL_STORAGE_POLICY);
-  const currentRole: UserRole = 'hr_admin';
+  const [appUsers, setAppUsers] = useState<AppUser[]>([]);
+  const currentRole: UserRole = currentUser?.role ?? 'employee_self';
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -106,6 +111,7 @@ export default function App() {
 
   const [viewerRecordId, setViewerRecordId] = useState<string | null>(null);
   const [deleteTargetRecord, setDeleteTargetRecord] = useState<TrainingRecord | null>(null);
+  const [deleteTrainingTarget, setDeleteTrainingTarget] = useState<TrainingRecord | null>(null);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
 
   const [toast, setToast] = useState<{
@@ -130,11 +136,18 @@ export default function App() {
     setPolicy(data.policy);
   };
 
+  const loadUsers = async () => {
+    const users = await apiRequest('/api/users') as AppUser[];
+    setAppUsers(users);
+  };
+
   useEffect(() => {
     void apiRequest('/api/auth/session')
-      .then(async () => {
+      .then(async (session: { user: AppUser }) => {
+        setCurrentUser(session.user);
         setAuthenticated(true);
         await loadData();
+        if (session.user.role === 'hr_admin') await loadUsers();
       })
       .catch(() => setAuthenticated(false))
       .finally(() => setAuthChecking(false));
@@ -143,13 +156,16 @@ export default function App() {
   const handleLogin = async (username: string, password: string) => {
     setAuthError('');
     try {
-      await apiRequest('/api/auth/login', {
+      const session = await apiRequest('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
+      const user = (session as { user: AppUser }).user;
+      setCurrentUser(user);
       setAuthenticated(true);
       await loadData();
+      if (user.role === 'hr_admin') await loadUsers();
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : 'Unable to sign in.');
       throw error;
@@ -159,6 +175,8 @@ export default function App() {
   const handleLogout = async () => {
     try { await apiRequest('/api/auth/logout', { method: 'POST' }); } catch { /* Clear local view even if the session expired. */ }
     setAuthenticated(false);
+    setCurrentUser(null);
+    setAppUsers([]);
     setPersonnelList([]);
     setRecords([]);
     setCertificationCatalog([]);
@@ -331,6 +349,28 @@ export default function App() {
     }
   };
 
+  const handleConfirmDeleteTraining = async (record: TrainingRecord) => {
+    try {
+      await apiRequest(`/api/training-records/${encodeURIComponent(record.id)}`, { method: 'DELETE' });
+      await loadData();
+      setDeleteTrainingTarget(null);
+      if (viewerRecordId === record.id) setViewerRecordId(null);
+      showToast(`Deleted training record ${record.id}.`, 'info');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Could not delete the training record.', 'error');
+    }
+  };
+
+  const handleAddUser = async (input: { username: string; name: string; password: string; role: UserRole }) => {
+    await apiRequest('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    await loadUsers();
+    showToast(`Added ${input.name} as ${input.username}.`, 'success');
+  };
+
   if (authChecking) {
     return <div className="min-h-screen flex items-center justify-center bg-[#ECECEC] text-sm text-slate-600">Loading secure workspace…</div>;
   }
@@ -342,8 +382,14 @@ export default function App() {
     <div className="min-h-screen flex bg-[#ECECEC] text-[#282F44]">
       <Sidebar
         activeSection={activeSection}
-        onSelectSection={setActiveSection}
+        onSelectSection={(section) => {
+          setActiveSection(section);
+          if (section === 'users') {
+            void loadUsers().catch((error) => showToast(error instanceof Error ? error.message : 'Could not load users.', 'error'));
+          }
+        }}
         currentRole={currentRole}
+        userName={currentUser?.name || ''}
         isOpenMobile={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         missingCount={summary.missing}
@@ -417,7 +463,7 @@ export default function App() {
                   </p>
                 </div>
 
-                <span className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-[#282F44]">Signed in · HR & Training Admin</span>
+                <span className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-[#282F44]">Signed in · {currentUser?.name || 'User'}</span>
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
@@ -656,23 +702,27 @@ export default function App() {
 
                               <td className="py-3.5 px-4 text-right whitespace-nowrap">
                                 {!doc ? (
-                                  allowUpload ? (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleOpenUploadModal('upload', rec.id)
-                                      }
-                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E6AF2E] text-xs font-semibold text-[#282F44] hover:bg-[#F5D061] whitespace-nowrap"
-                                    >
-                                      <Upload className="h-3.5 w-3.5" />
-                                      Upload Certificate
-                                    </button>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1 text-slate-400">
-                                      <Lock className="h-3.5 w-3.5" />
-                                      Restricted
-                                    </span>
-                                  )
+                                  <div className="inline-flex items-center justify-end gap-1">
+                                    {allowUpload ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenUploadModal('upload', rec.id)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E6AF2E] text-xs font-semibold text-[#282F44] hover:bg-[#F5D061] whitespace-nowrap"
+                                      >
+                                        <Upload className="h-3.5 w-3.5" />
+                                        Upload Certificate
+                                      </button>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 text-slate-400">
+                                        <Lock className="h-3.5 w-3.5" /> Restricted
+                                      </span>
+                                    )}
+                                    {currentRole === 'hr_admin' && (
+                                      <button type="button" onClick={() => setDeleteTrainingTarget(rec)} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-red-700 hover:bg-red-50" title="Delete training record" aria-label={`Delete training record ${rec.id}`}>
+                                        <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    )}
+                                  </div>
                                 ) : !allowView ? (
                                   <span className="inline-flex items-center gap-1 text-slate-400">
                                     <Lock className="h-3.5 w-3.5" />
@@ -722,6 +772,12 @@ export default function App() {
                                         aria-label={`Delete ${doc.original_filename}`}
                                       >
                                         <Trash2 className="h-4 w-4" />
+                                      </button>
+                                    )}
+                                    {currentRole === 'hr_admin' && (
+                                      <button type="button" onClick={() => setDeleteTrainingTarget(rec)} className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs text-red-700 hover:bg-red-50" title="Delete training record and attached files" aria-label={`Delete training record ${rec.id}`}>
+                                        <Trash2 className="h-4 w-4" />
+                                        <span>Record</span>
                                       </button>
                                     )}
                                   </div>
@@ -831,6 +887,16 @@ export default function App() {
                   showToast(`Added ${created.name} (${created.id}) to Personnel Directory.`, 'success');
                 } catch (error) { showToast(error instanceof Error ? error.message : 'Could not add personnel.', 'error'); }
               }}
+              onDeletePersonnel={async (personId) => {
+                try {
+                  await apiRequest(`/api/personnel/${encodeURIComponent(personId)}`, { method: 'DELETE' });
+                  await loadData();
+                  showToast(`Deleted personnel and related records (${personId}).`, 'info');
+                } catch (error) {
+                  showToast(error instanceof Error ? error.message : 'Could not delete personnel.', 'error');
+                  throw error;
+                }
+              }}
               onInspectEmployeeRecords={(employeeId) => {
                 setEmployeeFilter(employeeId);
                 setStatusFilter('all');
@@ -853,6 +919,10 @@ export default function App() {
                 } catch (error) { showToast(error instanceof Error ? error.message : 'Could not save policy.', 'error'); }
               }}
             />
+          )}
+
+          {activeSection === 'users' && currentRole === 'hr_admin' && (
+            <UserManagementView users={appUsers} onAddUser={handleAddUser} />
           )}
         </main>
       </div>
@@ -923,6 +993,19 @@ export default function App() {
               >
                 Delete Document
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteTrainingTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4" role="dialog" aria-modal="true" aria-labelledby="delete-training-title">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <h2 id="delete-training-title" className="font-display text-base font-semibold text-slate-900">Delete training record?</h2>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600">This permanently deletes <strong>{deleteTrainingTarget.training_title}</strong> for {deleteTrainingTarget.employee_name} ({deleteTrainingTarget.id}) and all attached document versions from RustFS. Upload history is retained.</p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" onClick={() => setDeleteTrainingTarget(null)} className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Cancel</button>
+              <button type="button" onClick={() => void handleConfirmDeleteTraining(deleteTrainingTarget)} className="rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700">Delete training record</button>
             </div>
           </div>
         </div>

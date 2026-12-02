@@ -6,6 +6,7 @@ import {
   LayoutGrid,
   ShieldCheck,
   Users,
+  UserCog,
   X,
 } from 'lucide-react';
 import { NavSection, UserRole } from '../types/training';
@@ -18,6 +19,7 @@ interface SidebarProps {
   isOpenMobile: boolean;
   onCloseMobile: () => void;
   missingCount: number;
+  userName: string;
 }
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: typeof Award }[] = [
@@ -28,6 +30,7 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: typeof Award }[] = [
   { id: 'personnel', label: 'Personnel Directory', icon: Users },
   { id: 'history', label: 'Upload History', icon: Clock },
   { id: 'policy', label: 'Storage & Access Policy', icon: ShieldCheck },
+  { id: 'users', label: 'User Management', icon: UserCog },
 ];
 
 export function Sidebar({
@@ -37,8 +40,9 @@ export function Sidebar({
   isOpenMobile,
   onCloseMobile,
   missingCount,
+  userName,
 }: SidebarProps) {
-  const userInfo = CURRENT_USER_BY_ROLE[currentRole];
+  const roleLabel = CURRENT_USER_BY_ROLE[currentRole].label;
 
   const content = (
     <div className="flex h-full flex-col justify-between bg-[#282F44] text-white border-r border-[#1F2537] w-64">
@@ -58,7 +62,7 @@ export function Sidebar({
         </div>
 
         <nav className="px-3 py-4 space-y-1" aria-label="Primary navigation">
-          {NAV_ITEMS.map((item) => {
+          {NAV_ITEMS.filter((item) => item.id !== 'users' || currentRole === 'hr_admin').map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
             return (
@@ -101,9 +105,9 @@ export function Sidebar({
       <div className="p-4 border-t border-white/10">
         <p className="text-xs text-slate-300">Signed in as</p>
         <p className="text-sm font-semibold text-white truncate mt-0.5">
-          {userInfo.name}
+          {userName}
         </p>
-        <p className="text-xs text-[#F5D061] truncate">{userInfo.label}</p>
+        <p className="text-xs text-[#F5D061] truncate">{roleLabel}</p>
       </div>
     </div>
   );

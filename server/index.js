@@ -79,6 +79,12 @@ function readSession(token) {
   }
   try {
     const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    // Sessions issued before database-backed accounts were added were admin-only.
+    if (!payload.role) {
+      payload.userId = 'legacy-admin';
+      payload.username = String(process.env.APP_LOGIN_USERNAME || 'admin').toLowerCase();
+      payload.role = 'hr_admin';
+    }
     return payload.exp > Date.now() ? payload : null;
   } catch {
     return null;
@@ -147,7 +153,42 @@ async function ensureSchema() {
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS app_users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('hr_admin','supervisor','employee_self','auditor')),
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
   `);
+}
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, hash] = String(stored || '').split(':');
+  if (!salt || !hash) return false;
+  const expected = Buffer.from(hash, 'hex');
+  const supplied = crypto.scryptSync(password, salt, expected.length);
+  return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+}
+
+async function ensureInitialAdmin() {
+  const username = String(process.env.APP_LOGIN_USERNAME || '').trim().toLowerCase();
+  const name = String(process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin').trim();
+  if (!username || !process.env.APP_LOGIN_PASSWORD) throw new Error('Initial admin credentials are missing.');
+  const result = await pool.query('SELECT id FROM app_users WHERE username=$1', [username]);
+  if (result.rowCount) return;
+  await pool.query(
+    'INSERT INTO app_users (id,username,display_name,password_hash,role) VALUES ($1,$2,$3,$4,$5)',
+    [crypto.randomUUID(), username, name || username, hashPassword(process.env.APP_LOGIN_PASSWORD), 'hr_admin'],
+  );
 }
 
 async function seedInitialData() {
@@ -251,8 +292,8 @@ async function getBootstrap() {
   };
 }
 
-function makeAudit({ action, record, document, notes }) {
-  const actorName = process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin';
+function makeAudit({ action, record, document, notes, actor }) {
+  const actorName = actor?.name || process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin';
   const audit = {
     id: `AUD-${crypto.randomUUID()}`,
     document_id: document.id,
@@ -266,7 +307,7 @@ function makeAudit({ action, record, document, notes }) {
     storage_file_id: document.storage_file_id,
     action,
     actor_name: actorName,
-    actor_role: 'hr_admin',
+    actor_role: actor?.role || 'hr_admin',
     timestamp: new Date().toISOString(),
     notes,
   };
@@ -312,7 +353,8 @@ app.get('/api/health', async (_req, res) => {
 
 app.get('/api/auth/session', (req, res) => {
   const session = readSession(req.cookies[COOKIE_NAME]);
-  return session ? res.json({ authenticated: true, name: session.name }) : res.status(401).json({ authenticated: false });
+  if (!session) return res.status(401).json({ authenticated: false });
+  return res.json({ authenticated: true, user: { id: session.userId, username: session.username, name: session.name, role: session.role } });
 });
 
 app.post('/api/auth/login', async (req, res) => {
@@ -320,17 +362,20 @@ app.post('/api/auth/login', async (req, res) => {
   const key = req.ip || 'unknown';
   const attempts = (loginAttempts.get(key) || []).filter((timestamp) => now - timestamp < 15 * 60_000);
   if (attempts.length >= 10) return res.status(429).json({ error: 'Too many login attempts. Try again later.' });
-  const username = String(req.body?.username || '');
+  const username = String(req.body?.username || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
-  const validUser = crypto.timingSafeEqual(sha256(username), sha256(process.env.APP_LOGIN_USERNAME));
-  const validPassword = crypto.timingSafeEqual(sha256(password), sha256(process.env.APP_LOGIN_PASSWORD));
-  if (!validUser || !validPassword) {
+  const result = await pool.query('SELECT id,username,display_name,password_hash,role FROM app_users WHERE username=$1 AND is_active=TRUE', [username]);
+  const user = result.rows[0];
+  if (!user || !verifyPassword(password, user.password_hash)) {
     loginAttempts.set(key, [...attempts, now]);
     return res.status(401).json({ error: 'Username or password is incorrect.' });
   }
   loginAttempts.delete(key);
   const token = signSession({
-    name: process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin',
+    userId: user.id,
+    username: user.username,
+    name: user.display_name,
+    role: user.role,
     exp: Date.now() + SESSION_TTL_SECONDS * 1000,
   });
   res.cookie(COOKIE_NAME, token, {
@@ -340,7 +385,7 @@ app.post('/api/auth/login', async (req, res) => {
     path: '/',
     maxAge: SESSION_TTL_SECONDS * 1000,
   });
-  return res.json({ authenticated: true, name: process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin' });
+  return res.json({ authenticated: true, user: { id: user.id, username: user.username, name: user.display_name, role: user.role } });
 });
 
 app.post('/api/auth/logout', (_req, res) => {
@@ -349,6 +394,41 @@ app.post('/api/auth/logout', (_req, res) => {
 });
 
 app.use('/api', requireAuth);
+
+function requireAdmin(req, res, next) {
+  if (req.user?.role !== 'hr_admin') return res.status(403).json({ error: 'Administrator access required.' });
+  next();
+}
+
+app.get('/api/users', requireAdmin, async (_req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT id,username,display_name,role,created_at FROM app_users WHERE is_active=TRUE ORDER BY created_at,username');
+    res.json(rows.map((user) => ({ id: user.id, username: user.username, name: user.display_name, role: user.role, created_at: user.created_at })));
+  } catch (error) { next(error); }
+});
+
+app.post('/api/users', requireAdmin, async (req, res, next) => {
+  try {
+    const username = String(req.body?.username || '').trim().toLowerCase();
+    const name = String(req.body?.name || '').trim();
+    const password = String(req.body?.password || '');
+    const role = String(req.body?.role || '');
+    if (!/^[a-z0-9._-]{3,64}$/.test(username)) return res.status(400).json({ error: 'Username must be 3–64 characters using letters, numbers, dots, underscores, or hyphens.' });
+    if (!name || name.length > 120) return res.status(400).json({ error: 'A name of up to 120 characters is required.' });
+    if (password.length < 12 || password.length > 256) return res.status(400).json({ error: 'Password must be between 12 and 256 characters.' });
+    if (!['hr_admin','supervisor','employee_self','auditor'].includes(role)) return res.status(400).json({ error: 'Select a valid role.' });
+    const id = crypto.randomUUID();
+    const { rows } = await pool.query(
+      'INSERT INTO app_users (id,username,display_name,password_hash,role) VALUES ($1,$2,$3,$4,$5) RETURNING id,username,display_name,role,created_at',
+      [id,username,name,hashPassword(password),role],
+    );
+    const user = rows[0];
+    res.status(201).json({ id: user.id, username: user.username, name: user.display_name, role: user.role, created_at: user.created_at });
+  } catch (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'That username is already in use.' });
+    next(error);
+  }
+});
 
 app.get('/api/bootstrap', async (_req, res, next) => {
   try {
@@ -396,7 +476,7 @@ app.post('/api/training-records', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-app.put('/api/policy', async (req, res, next) => {
+app.put('/api/policy', requireAdmin, async (req, res, next) => {
   try {
     const policy = req.body || {};
     if (!Number.isFinite(policy.maxFileSizeMb) || policy.maxFileSizeMb < 1 || policy.maxFileSizeMb > 100 || !Array.isArray(policy.allowedExtensions) || policy.allowedExtensions.length === 0) {
@@ -524,7 +604,64 @@ app.get('/api/documents/:documentId/download', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-app.delete('/api/documents/:documentId', async (req, res, next) => {
+app.delete('/api/training-records/:recordId', requireAdmin, async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const recordResult = await client.query('SELECT id,data FROM training_records WHERE id=$1 FOR UPDATE', [req.params.recordId]);
+    if (!recordResult.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Training record not found.' }); }
+    const record = recordResult.rows[0].data;
+    const documents = await client.query('SELECT id,s3_key,data FROM documents WHERE training_record_id=$1 AND deleted_at IS NULL FOR UPDATE', [req.params.recordId]);
+    for (const document of documents.rows) {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: document.s3_key }));
+      const audit = makeAudit({ action: 'delete', document: document.data, record, notes: `Deleted with training record ${req.params.recordId}.`, actor: req.user });
+      await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
+    }
+    await client.query('DELETE FROM documents WHERE training_record_id=$1', [req.params.recordId]);
+    await client.query('DELETE FROM training_records WHERE id=$1', [req.params.recordId]);
+    const notification = { id:`NTF-${crypto.randomUUID()}`, title:'Training Record Deleted', message:`${record.training_title} for ${record.employee_name} (${req.params.recordId}) was deleted.`, timestamp:new Date().toISOString(), kind:'warning', read:false };
+    await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
+    await client.query('COMMIT');
+    res.status(204).end();
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    next(error);
+  } finally { client.release(); }
+});
+
+app.delete('/api/personnel/:personnelId', requireAdmin, async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const personResult = await client.query('SELECT id,data FROM personnel WHERE id=$1 FOR UPDATE', [req.params.personnelId]);
+    if (!personResult.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Personnel not found.' }); }
+    const recordResult = await client.query('SELECT id,data FROM training_records WHERE personnel_id=$1 FOR UPDATE', [req.params.personnelId]);
+    const recordById = new Map(recordResult.rows.map((row) => [row.id, row.data]));
+    const recordIds = [...recordById.keys()];
+    if (recordIds.length) {
+      const documents = await client.query('SELECT id,training_record_id,s3_key,data FROM documents WHERE training_record_id=ANY($1::text[]) AND deleted_at IS NULL FOR UPDATE', [recordIds]);
+      for (const document of documents.rows) {
+        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: document.s3_key }));
+        const record = recordById.get(document.training_record_id);
+        const audit = makeAudit({ action: 'delete', document: document.data, record, notes: `Deleted with personnel ${req.params.personnelId}.`, actor: req.user });
+        await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
+      }
+      await client.query('DELETE FROM documents WHERE training_record_id=ANY($1::text[])', [recordIds]);
+      await client.query('DELETE FROM training_records WHERE personnel_id=$1', [req.params.personnelId]);
+    }
+    await client.query('DELETE FROM personnel WHERE id=$1', [req.params.personnelId]);
+    const person = personResult.rows[0].data;
+    const notification = { id:`NTF-${crypto.randomUUID()}`, title:'Personnel Deleted', message:`${person.name} (${req.params.personnelId}) and related records were deleted.`, timestamp:new Date().toISOString(), kind:'warning', read:false };
+    await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
+    await client.query('COMMIT');
+    res.status(204).end();
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    next(error);
+  } finally { client.release(); }
+});
+
+app.delete('/api/documents/:documentId', requireAdmin, async (req, res, next) => {
   try {
     const client = await pool.connect();
     try {
@@ -534,7 +671,7 @@ app.delete('/api/documents/:documentId', async (req, res, next) => {
       const item = rows[0];
       await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: item.s3_key }));
       await client.query('UPDATE documents SET is_active=FALSE,deleted_at=now() WHERE id=$1', [req.params.documentId]);
-      const audit = makeAudit({ action: 'delete', document: item.data, record: item.record_data, notes: `Deleted ${item.data.original_filename} from private storage.` });
+      const audit = makeAudit({ action: 'delete', document: item.data, record: item.record_data, notes: `Deleted ${item.data.original_filename} from private storage.`, actor: req.user });
       await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
       const notification = { id:`NTF-${crypto.randomUUID()}`, title:'Certificate Deleted', message:`${item.data.original_filename} was removed from ${item.record_data.employee_name} (${item.record_data.id}).`, timestamp:new Date().toISOString(), kind:'warning', read:false };
       await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
@@ -564,6 +701,7 @@ async function start() {
   requireAdminSetup();
   await pool.query('SELECT 1');
   await ensureSchema();
+  await ensureInitialAdmin();
   await seedInitialData();
   await ensureBucket();
   app.listen(PORT, '0.0.0.0', () => console.log(`Competency Monitoring listening on ${PORT}`));

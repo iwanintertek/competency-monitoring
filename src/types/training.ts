@@ -17,7 +17,16 @@ export type NavSection =
   | 'participants'
   | 'personnel'
   | 'history'
-  | 'policy';
+  | 'policy'
+  | 'users';
+
+export interface AppUser {
+  id: string;
+  username: string;
+  name: string;
+  role: UserRole;
+  created_at: string;
+}
 
 export interface CertificationCatalogItem {
   id: string;
