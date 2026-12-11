@@ -192,8 +192,15 @@ async function ensureInitialAdmin() {
 }
 
 async function seedInitialData() {
+  // Seed only on a brand-new database. Once seeded (or once real data exists), never reseed,
+  // otherwise deleting every personnel would bring the sample data back on the next restart.
+  const seeded = await pool.query("SELECT 1 FROM app_settings WHERE key='initial_seed_done'");
+  if (seeded.rowCount) return;
   const { rows } = await pool.query('SELECT count(*)::int AS count FROM personnel');
-  if (rows[0].count > 0) return;
+  if (rows[0].count > 0) {
+    await pool.query("INSERT INTO app_settings (key,value) VALUES ('initial_seed_done','true'::jsonb) ON CONFLICT (key) DO NOTHING");
+    return;
+  }
   const seed = JSON.parse(await fs.readFile(path.join(__dirname, 'seed-data.json'), 'utf8'));
   const client = await pool.connect();
   try {
@@ -216,6 +223,7 @@ async function seedInitialData() {
       'INSERT INTO app_settings (key,value) VALUES ($1,$2) ON CONFLICT (key) DO NOTHING',
       ['storage_policy', seed.policy],
     );
+    await client.query("INSERT INTO app_settings (key,value) VALUES ('initial_seed_done','true'::jsonb) ON CONFLICT (key) DO NOTHING");
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
@@ -336,6 +344,19 @@ async function addNotification(title, message, kind = 'success') {
     notification.timestamp,
     notification,
   ]);
+}
+
+async function deleteStoredObjects(keys) {
+  // Runs after the database commit: a storage failure must never block deleting a record.
+  for (const key of keys) {
+    try {
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+    } catch (error) {
+      const status = error?.$metadata?.httpStatusCode;
+      if (status === 404 || error?.name === 'NoSuchKey' || error?.name === 'NotFound') continue;
+      console.error(`Storage cleanup failed for ${key}:`, error?.name || '', error?.message || error);
+    }
+  }
 }
 
 app.disable('x-powered-by');
@@ -468,10 +489,11 @@ app.delete('/api/certifications/:certificationId', requireAdmin, async (req, res
     const recordResult = await client.query('SELECT id,data FROM training_records WHERE certification_id=$1 FOR UPDATE', [req.params.certificationId]);
     const recordById = new Map(recordResult.rows.map((row) => [row.id, row.data]));
     const recordIds = [...recordById.keys()];
+    let storageKeys = [];
     if (recordIds.length) {
       const documents = await client.query('SELECT id,training_record_id,s3_key,data FROM documents WHERE training_record_id=ANY($1::text[]) AND deleted_at IS NULL FOR UPDATE', [recordIds]);
+      storageKeys = documents.rows.map((document) => document.s3_key);
       for (const document of documents.rows) {
-        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: document.s3_key }));
         const record = recordById.get(document.training_record_id);
         const audit = makeAudit({ action: 'delete', document: document.data, record, notes: `Deleted with certification ${req.params.certificationId}.`, actor: req.user });
         await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
@@ -485,6 +507,7 @@ app.delete('/api/certifications/:certificationId', requireAdmin, async (req, res
     await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
     await client.query('COMMIT');
     res.status(204).end();
+    await deleteStoredObjects(storageKeys);
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     next(error);
@@ -644,8 +667,8 @@ app.delete('/api/training-records/:recordId', requireAdmin, async (req, res, nex
     if (!recordResult.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Training record not found.' }); }
     const record = recordResult.rows[0].data;
     const documents = await client.query('SELECT id,s3_key,data FROM documents WHERE training_record_id=$1 AND deleted_at IS NULL FOR UPDATE', [req.params.recordId]);
+    const storageKeys = documents.rows.map((document) => document.s3_key);
     for (const document of documents.rows) {
-      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: document.s3_key }));
       const audit = makeAudit({ action: 'delete', document: document.data, record, notes: `Deleted with training record ${req.params.recordId}.`, actor: req.user });
       await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
     }
@@ -655,6 +678,7 @@ app.delete('/api/training-records/:recordId', requireAdmin, async (req, res, nex
     await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
     await client.query('COMMIT');
     res.status(204).end();
+    await deleteStoredObjects(storageKeys);
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     next(error);
@@ -670,10 +694,11 @@ app.delete('/api/personnel/:personnelId', requireAdmin, async (req, res, next) =
     const recordResult = await client.query('SELECT id,data FROM training_records WHERE personnel_id=$1 FOR UPDATE', [req.params.personnelId]);
     const recordById = new Map(recordResult.rows.map((row) => [row.id, row.data]));
     const recordIds = [...recordById.keys()];
+    let storageKeys = [];
     if (recordIds.length) {
       const documents = await client.query('SELECT id,training_record_id,s3_key,data FROM documents WHERE training_record_id=ANY($1::text[]) AND deleted_at IS NULL FOR UPDATE', [recordIds]);
+      storageKeys = documents.rows.map((document) => document.s3_key);
       for (const document of documents.rows) {
-        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: document.s3_key }));
         const record = recordById.get(document.training_record_id);
         const audit = makeAudit({ action: 'delete', document: document.data, record, notes: `Deleted with personnel ${req.params.personnelId}.`, actor: req.user });
         await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
@@ -687,6 +712,7 @@ app.delete('/api/personnel/:personnelId', requireAdmin, async (req, res, next) =
     await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
     await client.query('COMMIT');
     res.status(204).end();
+    await deleteStoredObjects(storageKeys);
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     next(error);
@@ -695,13 +721,13 @@ app.delete('/api/personnel/:personnelId', requireAdmin, async (req, res, next) =
 
 app.delete('/api/documents/:documentId', requireAdmin, async (req, res, next) => {
   try {
+    let item;
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       const { rows } = await client.query('SELECT d.s3_key,d.data,r.id,r.data AS record_data FROM documents d JOIN training_records r ON r.id=d.training_record_id WHERE d.id=$1 AND d.is_active=TRUE AND d.deleted_at IS NULL FOR UPDATE OF d,r', [req.params.documentId]);
       if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Document not found.' }); }
-      const item = rows[0];
-      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: item.s3_key }));
+      item = rows[0];
       await client.query('UPDATE documents SET is_active=FALSE,deleted_at=now() WHERE id=$1', [req.params.documentId]);
       const audit = makeAudit({ action: 'delete', document: item.data, record: item.record_data, notes: `Deleted ${item.data.original_filename} from private storage.`, actor: req.user });
       await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
@@ -711,6 +737,7 @@ app.delete('/api/documents/:documentId', requireAdmin, async (req, res, next) =>
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
     res.status(204).end();
+    await deleteStoredObjects([item.s3_key]);
   } catch (error) { next(error); }
 });
 
@@ -719,9 +746,9 @@ app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not foun
 app.use(express.static(path.join(__dirname, '../dist'), { index: false, maxAge: '1h' }));
 app.get('*', (_req, res) => res.sendFile(path.join(__dirname, '../dist/index.html')));
 
-app.use((error, _req, res, _next) => {
+app.use((error, req, res, _next) => {
   const message = error?.message || 'Internal server error.';
-  console.error('Request failed:', message);
+  console.error(`Request failed: ${req.method} ${req.originalUrl} -> ${error?.name || 'Error'}${error?.code ? ` (${error.code})` : ''}: ${message}`);
   if (res.headersSent) return;
   if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
     return res.status(413).json({ error: 'File exceeds the upload limit.' });
