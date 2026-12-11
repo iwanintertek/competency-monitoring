@@ -3,6 +3,7 @@ import {
   CheckSquare,
   Clock,
   FileBadge2,
+  FileSpreadsheet,
   LayoutGrid,
   ShieldCheck,
   Users,
@@ -31,6 +32,7 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: typeof Award }[] = [
   { id: 'history', label: 'Upload History', icon: Clock },
   { id: 'policy', label: 'Storage & Access Policy', icon: ShieldCheck },
   { id: 'users', label: 'User Management', icon: UserCog },
+  { id: 'import', label: 'Import from Excel', icon: FileSpreadsheet },
 ];
 
 export function Sidebar({
@@ -62,7 +64,7 @@ export function Sidebar({
         </div>
 
         <nav className="px-3 py-4 space-y-1" aria-label="Primary navigation">
-          {NAV_ITEMS.filter((item) => item.id !== 'users' || currentRole === 'hr_admin').map((item) => {
+          {NAV_ITEMS.filter((item) => (item.id !== 'users' && item.id !== 'import') || currentRole === 'hr_admin').map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
             return (

@@ -14,6 +14,7 @@ import {
   GetObjectCommand,
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
+import { parseWorkbook, planImport, summarize, buildTemplate } from './excel-import.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -42,6 +43,11 @@ const bucket = process.env.RUSTFS_BUCKET || 'competency-monitoring-media';
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
+});
+
+const excelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: 1 },
 });
 
 const supportedExtensions = new Set(['pdf', 'jpg', 'jpeg', 'png', 'docx', 'xlsx']);
@@ -739,6 +745,74 @@ app.delete('/api/documents/:documentId', requireAdmin, async (req, res, next) =>
     res.status(204).end();
     await deleteStoredObjects([item.s3_key]);
   } catch (error) { next(error); }
+});
+
+app.get('/api/import/template', requireAdmin, async (_req, res, next) => {
+  try {
+    const buffer = await buildTemplate();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="competency-import-template.xlsx"');
+    res.send(Buffer.from(buffer));
+  } catch (error) { next(error); }
+});
+
+async function loadImportState(db) {
+  const [people, certs, records] = await Promise.all([
+    db.query('SELECT data FROM personnel'),
+    db.query('SELECT data FROM certifications'),
+    db.query('SELECT id,personnel_id,certification_id,data FROM training_records'),
+  ]);
+  return { personnel: people.rows.map((r) => r.data), certifications: certs.rows.map((r) => r.data), records: records.rows };
+}
+
+// POST with ?dryRun=1 to validate and preview; without it the import is applied in one transaction (all or nothing).
+app.post('/api/import/excel', requireAdmin, excelUpload.single('file'), async (req, res, next) => {
+  if (!req.file) return res.status(400).json({ error: 'Choose an Excel (.xlsx) file.' });
+  if (path.extname(req.file.originalname).toLowerCase() !== '.xlsx') return res.status(400).json({ error: 'Only .xlsx files are supported. In Excel use File > Save As > Excel Workbook (.xlsx).' });
+  let parsed;
+  try { parsed = await parseWorkbook(req.file.buffer); }
+  catch { return res.status(400).json({ error: 'The file could not be read as an Excel workbook.' }); }
+  const dryRun = req.query.dryRun === '1';
+  if (dryRun) {
+    try {
+      const { plan, errors } = planImport(parsed, await loadImportState(pool));
+      return res.json({ applied: false, summary: summarize(plan), errors: errors.slice(0, 200), errorCount: errors.length });
+    } catch (error) { return next(error); }
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('LOCK TABLE personnel, certifications, training_records IN SHARE ROW EXCLUSIVE MODE');
+    const { plan, errors } = planImport(parsed, await loadImportState(client));
+    if (errors.length) {
+      await client.query('ROLLBACK');
+      return res.status(422).json({ applied: false, summary: summarize(plan), errors: errors.slice(0, 200), errorCount: errors.length, error: 'Fix the listed rows before importing.' });
+    }
+    for (const person of plan.personnel.create) await client.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
+    for (const person of plan.personnel.update) await client.query('UPDATE personnel SET data=$2 WHERE id=$1', [person.id, person]);
+    for (const cert of plan.certifications.create) {
+      cert.id = `CRT-${crypto.randomUUID()}`;
+      await client.query('INSERT INTO certifications (id,data) VALUES ($1,$2)', [cert.id, cert]);
+    }
+    for (const cert of plan.certifications.update) await client.query('UPDATE certifications SET data=$2 WHERE id=$1', [cert.id, cert]);
+    for (const entry of plan.training.create) {
+      const { personnel: person, certification: cert } = entry;
+      const id = `TRN-${new Date().getUTCFullYear()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const record = { id, personnel_id: person.id, employee_name: person.name, employee_role: person.role, department: person.department, training_title: cert.title, training_provider: cert.provider, competency_code: cert.competency_code, completed_date: entry.completed_date, expiry_date: entry.expiry_date, document: null, previous_versions: [] };
+      await client.query('INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4)', [id, person.id, cert.id, record]);
+    }
+    for (const entry of plan.training.update) {
+      await client.query("UPDATE training_records SET data=jsonb_set(data,'{expiry_date}',$2::jsonb) WHERE id=$1", [entry.id, JSON.stringify(entry.expiry_date)]);
+    }
+    const summary = summarize(plan);
+    const notification = { id:`NTF-${crypto.randomUUID()}`, title:'Excel Import Completed', message:`${req.file.originalname}: ${summary.personnel.create} personnel, ${summary.certifications.create} certification(s) and ${summary.training.create} training record(s) added; ${summary.personnel.update + summary.certifications.update + summary.training.update} updated.`, timestamp:new Date().toISOString(), kind:'success', read:false };
+    await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
+    await client.query('COMMIT');
+    res.json({ applied: true, summary, errors: [], errorCount: 0 });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    next(error);
+  } finally { client.release(); }
 });
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));

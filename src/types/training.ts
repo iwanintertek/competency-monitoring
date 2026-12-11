@@ -18,7 +18,8 @@ export type NavSection =
   | 'personnel'
   | 'history'
   | 'policy'
-  | 'users';
+  | 'users'
+  | 'import';
 
 export interface AppUser {
   id: string;

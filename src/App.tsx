@@ -26,6 +26,7 @@ import { StoragePolicyView } from './components/StoragePolicyView';
 import { TrainingParticipantsView } from './components/TrainingParticipantsView';
 import { UploadHistoryView } from './components/UploadHistoryView';
 import { UserManagementView } from './components/UserManagementView';
+import { ExcelImportView } from './components/ExcelImportView';
 import { UploadReplaceModal } from './components/UploadReplaceModal';
 import { INITIAL_STORAGE_POLICY } from './data/mockTrainingData';
 import {
@@ -76,6 +77,7 @@ const SECTION_BREADCRUMBS: Record<NavSection, string> = {
   history: 'Upload History',
   policy: 'Storage & Access Policy',
   users: 'User Management',
+  import: 'Import from Excel',
 };
 
 export default function App() {
@@ -931,6 +933,10 @@ export default function App() {
 
           {activeSection === 'users' && currentRole === 'hr_admin' && (
             <UserManagementView users={appUsers} onAddUser={handleAddUser} />
+          )}
+
+          {activeSection === 'import' && currentRole === 'hr_admin' && (
+            <ExcelImportView onImported={async () => { await loadData(); showToast('Excel import completed.', 'success'); }} />
           )}
         </main>
       </div>
