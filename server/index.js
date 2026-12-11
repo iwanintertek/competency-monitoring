@@ -762,7 +762,13 @@ async function start() {
   await ensureSchema();
   await ensureInitialAdmin();
   await seedInitialData();
-  await ensureBucket();
+  try {
+    await ensureBucket();
+  } catch (error) {
+    // Keep serving (records can still be listed and deleted); file upload/download will fail until storage is fixed.
+    const status = error?.$metadata?.httpStatusCode;
+    console.error(`RustFS bucket check failed (HTTP ${status ?? 'n/a'}, ${error?.name || 'Error'}): check RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY.`);
+  }
   app.listen(PORT, '0.0.0.0', () => console.log(`Competency Monitoring listening on ${PORT}`));
 }
 
