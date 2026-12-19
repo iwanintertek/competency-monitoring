@@ -20,7 +20,8 @@ This repository is configured for Dokploy and builds as a Docker image:
 - Build context: repository root (`.`)
 - Production branch: `main`
 - Container port: `3000`
-- Domain: `competencymonitoring.vector-intertek.web.id`
+- Domain: `petro-manpower.vectorsync.web.id`
+- Legacy domain: `competencymonitoring.vector-intertek.web.id` (301 redirect to the new domain, path and query preserved, via a Dokploy redirect rule on the application)
 
 Dokploy project: `competency-monitoring`, environment: `production`, application: `competency-monitoring-web`.
 Pushes to `main` should trigger deployments after its GitHub provider is connected in Dokploy.
