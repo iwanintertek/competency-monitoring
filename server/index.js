@@ -15,6 +15,7 @@ import {
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { parseWorkbook, planImport, summarize, buildTemplate } from './excel-import.js';
+import { createHubRouter } from './hub-api.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -97,11 +98,31 @@ function readSession(token) {
   }
 }
 
+// Account status (active flag + current role) is re-checked against the database, so deactivating a user or
+// changing their role (e.g. from Command Center) takes effect within USER_STATUS_TTL_MS instead of at cookie expiry.
+const USER_STATUS_TTL_MS = 30_000;
+const userStatusCache = new Map();
+async function currentAccount(userId) {
+  const hit = userStatusCache.get(userId);
+  if (hit && hit.exp > Date.now()) return hit.value;
+  const { rows } = await pool.query('SELECT role, is_active FROM app_users WHERE id=$1', [userId]);
+  const value = rows[0] || null;
+  userStatusCache.set(userId, { value, exp: Date.now() + USER_STATUS_TTL_MS });
+  return value;
+}
+
 function requireAuth(req, res, next) {
   const session = readSession(req.cookies[COOKIE_NAME]);
   if (!session) return res.status(401).json({ error: 'Authentication required.' });
-  req.user = session;
-  next();
+  if (session.userId === 'legacy-admin') {
+    req.user = session;
+    return next();
+  }
+  currentAccount(session.userId).then((account) => {
+    if (!account || !account.is_active) return res.status(401).json({ error: 'Authentication required.' });
+    req.user = { ...session, role: account.role };
+    next();
+  }, next);
 }
 
 function requireAdminSetup() {
@@ -366,6 +387,9 @@ async function deleteStoredObjects(keys) {
 }
 
 app.disable('x-powered-by');
+// Command Center connector (enabled when HUB_KEY is set). Mounted before express.json: it needs the raw body for HMAC.
+app.use('/hub-api', createHubRouter({ pool, hashPassword, onUserChanged: (id) => userStatusCache.delete(id) }));
+
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
 
