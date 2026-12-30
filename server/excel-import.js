@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import { isActivePersonnel } from '../shared/personnel.js';
 
 // Sheet and column names accepted in English and Indonesian, matched case- and punctuation-insensitively.
 const SHEETS = {
@@ -9,12 +10,14 @@ const SHEETS = {
 
 const COLUMNS = {
   personnel: {
-    id: ['employeeid', 'id', 'idkaryawan', 'nik', 'personnelid'],
+    id: ['employeeid', 'id', 'idkaryawan', 'personnelid'],
+    nik: ['nik', 'nomorinduk', 'nomorindukkaryawan', 'noinduk'],
     name: ['name', 'nama', 'fullname', 'namalengkap', 'employeename'],
     role: ['role', 'position', 'jabatan', 'posisi'],
     department: ['department', 'departemen', 'dept', 'divisi'],
     email: ['email', 'surel'],
     location: ['location', 'lokasi', 'site'],
+    status: ['status', 'statuspersonel', 'statuskaryawan'],
   },
   certifications: {
     code: ['competencycode', 'code', 'kode', 'kodekompetensi'],
@@ -25,7 +28,8 @@ const COLUMNS = {
     description: ['description', 'deskripsi', 'keterangan'],
   },
   training: {
-    employeeId: ['employeeid', 'idkaryawan', 'nik', 'personnelid'],
+    employeeId: ['employeeid', 'idkaryawan', 'personnelid'],
+    nik: ['nik', 'nomorinduk', 'nomorindukkaryawan', 'noinduk'],
     employeeName: ['employeename', 'name', 'nama', 'namakaryawan'],
     code: ['competencycode', 'code', 'kode', 'kodekompetensi'],
     completed: ['completeddate', 'completed', 'tanggalselesai', 'tanggalpelatihan', 'tanggal'],
@@ -97,7 +101,10 @@ export function readSheet(worksheet, columns) {
     const values = {};
     let empty = true;
     for (const [field, col] of Object.entries(map)) {
-      const value = cellText(row.getCell(col).value);
+      const cell = row.getCell(col);
+      let value = cellText(cell.value);
+      // A number shown with leading zeros through a format such as 000000 is read as shown.
+      if (typeof value === 'number' && /^0{2,}$/.test(cell.numFmt || '')) value = String(value).padStart(cell.numFmt.length, '0');
       values[field] = value;
       if (value !== '') empty = false;
     }
@@ -121,6 +128,62 @@ export async function parseWorkbook(buffer) {
 
 export const str = (value) => (value instanceof Date ? value.toISOString().slice(0, 10) : String(value ?? '').trim());
 
+const STATUS_VALUES = {
+  active: ['active', 'aktif', 'ya', 'yes'],
+  inactive: ['inactive', 'tidakaktif', 'nonaktif', 'tidak', 'no'],
+};
+
+/** Finds people by Employee ID, then NIK, then Name. Contradictions and ambiguous names are errors, never guesses. */
+function createPeopleIndex(people) {
+  const byId = new Map();
+  const nikKey = (nik) => String(nik || '').toUpperCase();
+  const all = () => [...byId.values()];
+  const set = (person) => byId.set(person.id.toUpperCase(), person);
+  people.forEach(set);
+  // Lookups by NIK and name are rebuilt only after a change.
+  let lookups = null;
+  const getLookups = () => {
+    if (lookups) return lookups;
+    lookups = { byNik: new Map(), byName: new Map() };
+    for (const person of all()) {
+      if (person.nik) lookups.byNik.set(nikKey(person.nik), person);
+      const key = norm(person.name);
+      lookups.byName.set(key, [...(lookups.byName.get(key) || []), person]);
+    }
+    return lookups;
+  };
+  const describe = (person) => `${person.name} (${person.id})`;
+  return {
+    add(person) {
+      const previous = byId.get(person.id.toUpperCase());
+      set(person);
+      if (!lookups) return;
+      if (previous) { lookups = null; return; }
+      if (person.nik) lookups.byNik.set(nikKey(person.nik), person);
+      const key = norm(person.name);
+      lookups.byName.set(key, [...(lookups.byName.get(key) || []), person]);
+    },
+    find({ id, nik, name }) {
+      const { byNik, byName } = getLookups();
+      const nikOwner = nik ? byNik.get(nikKey(nik)) : undefined;
+      const namesakes = name ? byName.get(norm(name)) || [] : [];
+      if (nikOwner && namesakes.length && !namesakes.includes(nikOwner)) {
+        return { error: `NIK ${nik} belongs to ${describe(nikOwner)}, but the name matches ${namesakes.map(describe).join(', ')}.` };
+      }
+      if (id) {
+        const person = byId.get(id.toUpperCase());
+        if (nikOwner && nikOwner !== person) return { error: `NIK ${nik} belongs to ${describe(nikOwner)}, not to ${id}.` };
+        return { person };
+      }
+      if (nikOwner) return { person: nikOwner };
+      if (namesakes.length > 1) return { error: `${namesakes.length} people have this name (${namesakes.map((p) => p.id).join(', ')}). Fill in Employee ID.` };
+      const [person] = namesakes;
+      if (person && nik && person.nik) return { error: `The name matches ${describe(person)}, whose NIK is ${person.nik}, not ${nik}. Fill in Employee ID.` };
+      return { person };
+    },
+  };
+}
+
 /**
  * Validates parsed sheets against the current data and returns the changes to make.
  * `existing` holds { personnel: [], certifications: [], records: [{ id, personnel_id, certification_id, data }] }.
@@ -136,8 +199,7 @@ export function planImport(parsed, existing) {
   }
 
   // Personnel
-  const peopleById = new Map(existing.personnel.map((p) => [p.id.toUpperCase(), p]));
-  const peopleByName = new Map(existing.personnel.map((p) => [norm(p.name), p]));
+  const people = createPeopleIndex(existing.personnel);
   let nextNumber = Math.max(1200, ...existing.personnel.map((p) => (/^EMP-\d+$/.test(p.id) ? Number(p.id.slice(4)) : 0))) + 1;
   if (parsed.personnel) {
     const { sheet, rows, headerFound } = parsed.personnel;
@@ -148,25 +210,32 @@ export function planImport(parsed, existing) {
       const role = str(values.role);
       const id = str(values.id).toUpperCase();
       if (!name) { err(sheet, row, 'Name is required.'); continue; }
-      const key = id || `name:${norm(name)}`;
-      if (seen.has(key)) { err(sheet, row, `Duplicate person in this sheet (${id || name}).`); continue; }
-      seen.add(key);
-      const current = id ? peopleById.get(id) : peopleByName.get(norm(name));
+      const nik = str(values.nik);
+      if (nik.length > 50) { err(sheet, row, 'NIK can be at most 50 characters.'); continue; }
+      const rawStatus = str(values.status);
+      const status = Object.keys(STATUS_VALUES).find((key) => STATUS_VALUES[key].includes(norm(rawStatus)));
+      if (rawStatus && !status) { err(sheet, row, `Unknown status "${rawStatus}". Use Aktif or Tidak Aktif.`); continue; }
+      const { person: current, error } = people.find({ id, nik, name });
+      if (error) { err(sheet, row, error); continue; }
+      if (current && seen.has(current.id)) { err(sheet, row, `Duplicate person in this sheet (${id || nik || name}).`); continue; }
       if (!current && !role) { err(sheet, row, 'Role is required for a new person.'); continue; }
       const person = {
         id: current?.id || id || `EMP-${nextNumber++}`,
-        name: current && !id ? current.name : name,
+        name: current && !id && !nik ? current.name : name,
+        nik: nik || current?.nik || '',
         role: role || current.role,
         department: str(values.department) || current?.department || '',
         email: str(values.email) || current?.email || '',
         location: str(values.location) || current?.location || 'Jakarta Site',
+        status: status || (isActivePersonnel(current) ? 'active' : 'inactive'),
       };
       if (current) {
-        const changed = ['name', 'role', 'department', 'email', 'location'].some((f) => person[f] !== current[f]);
+        const before = { ...current, nik: current.nik || '', status: isActivePersonnel(current) ? 'active' : 'inactive' };
+        const changed = ['name', 'nik', 'role', 'department', 'email', 'location', 'status'].some((f) => person[f] !== before[f]);
         if (changed) plan.personnel.update.push(person);
       } else plan.personnel.create.push(person);
-      peopleById.set(person.id.toUpperCase(), person);
-      peopleByName.set(norm(person.name), person);
+      people.add(person);
+      seen.add(person.id);
     }
   }
 
@@ -228,9 +297,11 @@ export function planImport(parsed, existing) {
     for (const { row, values } of rows) {
       const id = str(values.employeeId).toUpperCase();
       const name = str(values.employeeName);
-      const person = id ? peopleById.get(id) : name ? peopleByName.get(norm(name)) : null;
-      if (!id && !name) { err(sheet, row, 'Employee ID or Employee Name is required.'); continue; }
-      if (!person) { err(sheet, row, `Employee ${id || name} was not found in the Personnel Directory or the Personnel sheet.`); continue; }
+      const nik = str(values.nik);
+      if (!id && !nik && !name) { err(sheet, row, 'Employee ID, NIK or Employee Name is required.'); continue; }
+      const { person, error } = people.find({ id, nik, name });
+      if (error) { err(sheet, row, error); continue; }
+      if (!person) { err(sheet, row, `Employee ${id || nik || name} was not found in the Personnel Directory or the Personnel sheet.`); continue; }
       const code = str(values.code).toUpperCase();
       const cert = certsByCode.get(code);
       if (!code) { err(sheet, row, 'Competency Code is required.'); continue; }
@@ -279,25 +350,30 @@ export async function buildTemplate() {
     headers.forEach((_, i) => { sheet.getColumn(i + 1).width = widths[i]; });
     return sheet;
   };
-  add('Personnel', ['Employee ID', 'Name', 'Role', 'Department', 'Email', 'Location'],
-    ['EMP-2001', 'Contoh Nama', 'Maintenance Technician', 'Field Operations', 'nama@company.co.id', 'Balikpapan Plant'],
-    [14, 28, 28, 22, 30, 22]);
+  const personnel = add('Personnel', ['Employee ID', 'NIK', 'Name', 'Role', 'Department', 'Email', 'Location', 'Status'],
+    ['EMP-2001', '070050', 'Contoh Nama', 'Maintenance Technician', 'Field Operations', 'nama@company.co.id', 'Balikpapan Plant', 'Aktif'],
+    [14, 16, 28, 28, 22, 30, 22, 14]);
+  personnel.getColumn(2).numFmt = '@';
+  personnel.getCell('H2').dataValidation = { type: 'list', allowBlank: true, formulae: ['"Aktif,Tidak Aktif"'] };
   const certs = add('Certifications', ['Competency Code', 'Title', 'Provider', 'Category', 'Validity (months)', 'Description'],
     ['HSE-K3-401', 'Ahli K3 Umum', 'Kemnaker RI', 'Professional Certification', 36, 'Isi 0 untuk sertifikat tanpa masa berlaku'],
     [18, 34, 26, 30, 18, 40]);
   certs.getCell('D2').dataValidation = { type: 'list', allowBlank: true, formulae: [`"${CATEGORIES.join(',')}"`] };
-  const training = add('Training', ['Employee ID', 'Employee Name', 'Competency Code', 'Completed Date', 'Expiry Date'],
-    ['EMP-2001', 'Contoh Nama', 'HSE-K3-401', new Date(Date.UTC(2025, 10, 18)), null],
-    [14, 28, 18, 16, 16]);
-  training.getColumn(4).numFmt = 'yyyy-mm-dd';
+  const training = add('Training', ['Employee ID', 'NIK', 'Employee Name', 'Competency Code', 'Completed Date', 'Expiry Date'],
+    ['EMP-2001', '070050', 'Contoh Nama', 'HSE-K3-401', new Date(Date.UTC(2025, 10, 18)), null],
+    [14, 16, 28, 18, 16, 16]);
+  training.getColumn(2).numFmt = '@';
   training.getColumn(5).numFmt = 'yyyy-mm-dd';
+  training.getColumn(6).numFmt = 'yyyy-mm-dd';
   const notes = workbook.addWorksheet('Petunjuk');
   [
     'Petunjuk import',
     '1. Isi sheet yang diperlukan saja; sheet yang kosong atau dihapus akan dilewati. Hapus baris contoh sebelum import.',
     '2. Personnel: Employee ID boleh kosong (ID dibuat otomatis). Jika ID atau nama sudah ada, datanya diperbarui. Department boleh kosong.',
+    '   NIK berupa teks (contoh 070050), boleh kosong, dan harus unik. Status: Aktif atau Tidak Aktif; kosong berarti tidak diubah.',
+    '   Orang dicocokkan lewat Employee ID, lalu NIK, lalu Name. Jika NIK dan Name menunjuk ke orang berbeda, baris itu ditolak.',
     '3. Certifications: dicocokkan lewat Competency Code. Validity (months) diisi 0 untuk sertifikat tanpa masa berlaku.',
-    '4. Training: isi Employee ID atau Employee Name, Competency Code dan Completed Date.',
+    '4. Training: isi Employee ID, NIK atau Employee Name, Competency Code dan Completed Date.',
     '   Expiry Date boleh kosong: dihitung otomatis dari masa berlaku sertifikasi.',
     '5. Format tanggal: tanggal Excel, YYYY-MM-DD, atau DD/MM/YYYY.',
     '6. File sertifikat (PDF/gambar) tidak diimpor lewat Excel; unggah dari halaman Training & Certifications atau Bulk Upload Certificates.',

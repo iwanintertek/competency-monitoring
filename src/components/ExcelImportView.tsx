@@ -93,7 +93,7 @@ export function ExcelImportView({ onImported }: ExcelImportViewProps) {
         <div className="rounded-xl border border-slate-200 bg-white p-5">
           <h2 className="text-sm font-semibold text-slate-900">1. Prepare the file</h2>
           <p className="mt-1 text-xs leading-relaxed text-slate-500">
-            Use sheets named <strong>Personnel</strong>, <strong>Certifications</strong> and <strong>Training</strong>. Fill only the sheets you need. Existing people are matched by Employee ID (or name), certifications by Competency Code. Certificate files are not imported.
+            Use sheets named <strong>Personnel</strong>, <strong>Certifications</strong> and <strong>Training</strong>. Fill only the sheets you need. Existing people are matched by Employee ID, then NIK, then name, certifications by Competency Code. Certificate files are not imported.
           </p>
           <a href="/api/import/template" download className="mt-4 inline-flex items-center gap-2 rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">
             <Download className="h-4 w-4" /> Download template

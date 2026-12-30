@@ -10,6 +10,8 @@ export type DocumentCategory =
 
 export type UserRole = 'hr_admin' | 'supervisor' | 'employee_self' | 'auditor';
 
+export type PersonnelStatus = 'active' | 'inactive';
+
 export type NavSection =
   | 'training'
   | 'matrix'
@@ -72,6 +74,8 @@ export interface TrainingRecord {
   id: string;
   personnel_id: string;
   employee_name: string;
+  employee_nik?: string;
+  personnel_status?: PersonnelStatus;
   employee_role: string;
   department: string;
   training_title: string;
@@ -85,6 +89,8 @@ export interface TrainingRecord {
 
 export interface PersonnelMember {
   id: string;
+  nik?: string;
+  status?: PersonnelStatus;
   name: string;
   role: string;
   department: string;

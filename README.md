@@ -35,6 +35,10 @@ Admins can add application accounts from **User Management** with a password of 
 
 **Bulk Upload Certificates** (HR & Training Admin only) attaches many PDF, JPG, JPEG or PNG files to existing training records. An `.xlsx` manifest with File Name, Employee Name, Competency Code and Completed Date decides where each file goes; anything that does not match exactly one file and one record is reported and never uploaded. Repeating an upload is safe: a file whose content is already attached to the record is left as is.
 
+Personnel have an optional, unique **NIK** (text, so `070050` keeps its zero) next to the internal Employee ID, which stays the key. Excel import matches people by Employee ID, then NIK, then Name, and rejects rows where these contradict each other. **Inactive** personnel keep all their data but are left out of summaries.
+
+The first start with the NIK feature saves a verified snapshot of all tables to the private bucket (`backups/<time>-before-nik-<id>.json.gz`, key written to the server log) and only then adds the unique NIK index. If the backup fails, the server does not start and nothing is migrated. The backup includes password hashes, so keep it private.
+
 "Today", days remaining and certificate status are defined once in `shared/certificate-status.js` (calendar dates in Asia/Jakarta) and used by both the frontend and the server.
 
 Dokploy provisions the PostgreSQL resource in the `production` environment and injects its connection string, RustFS endpoint and credentials, and generated admin login into the application's environment. The local `.env.dokploy` file contains deployment credentials and is ignored by Git; never commit it. `.env.example` contains placeholders for local development only.

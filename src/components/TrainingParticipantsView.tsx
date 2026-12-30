@@ -200,6 +200,7 @@ export function TrainingParticipantsView({
       ({ person }) =>
         person.name.toLowerCase().includes(pq) ||
         person.id.toLowerCase().includes(pq) ||
+        (person.nik ?? '').toLowerCase().includes(pq) ||
         person.department.toLowerCase().includes(pq) ||
         person.role.toLowerCase().includes(pq)
     );
@@ -212,6 +213,7 @@ export function TrainingParticipantsView({
       ({ person }) =>
         person.name.toLowerCase().includes(pq) ||
         person.id.toLowerCase().includes(pq) ||
+        (person.nik ?? '').toLowerCase().includes(pq) ||
         person.department.toLowerCase().includes(pq) ||
         person.role.toLowerCase().includes(pq)
     );

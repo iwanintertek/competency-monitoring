@@ -11,6 +11,7 @@ import {
 import {
   CertificationCatalogItem,
   PersonnelMember,
+  PersonnelStatus,
   TrainingRecord,
   UserRole,
 } from '../types/training';
@@ -23,7 +24,8 @@ import {
   getValidityStatus,
   VALIDITY_LABELS,
 } from '../../shared/certificate-status.js';
-import { DocumentBadge, ValidityBadge } from './StatusBadges';
+import { isActivePersonnel, PERSONNEL_STATUS_LABELS } from '../../shared/personnel.js';
+import { DocumentBadge, InactiveBadge, ValidityBadge } from './StatusBadges';
 import {
   canUserPerformAction,
   formatValidityDuration,
@@ -77,6 +79,7 @@ export function CompetencyMatrixView({
   const today = getToday();
   const [searchQuery, setSearchQuery] = useState('');
   const [departmentFilter, setDepartmentFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | PersonnelStatus>('active');
   const [rowFilter, setRowFilter] = useState<MatrixRowFilter>('all');
 
   const columns: MatrixColumn[] = useMemo(() => {
@@ -126,14 +129,16 @@ export function CompetencyMatrixView({
     return lookup;
   }, [records]);
 
+  const activePersonnel = useMemo(() => personnel.filter(isActivePersonnel), [personnel]);
+
   const matrixStats = useMemo(() => {
-    const totalCells = personnel.length * columns.length;
+    const totalCells = activePersonnel.length * columns.length;
     const validity = { valid: 0, expiring: 0, expired: 0, no_expiration: 0 };
     const documents = { attached: 0, missing: 0 };
     let covered = 0;
     let notTaken = 0;
 
-    for (const person of personnel) {
+    for (const person of activePersonnel) {
       for (const col of columns) {
         const rec = recordLookup.get(`${person.id}::${col.competency_code}`);
         if (!rec) {
@@ -149,11 +154,12 @@ export function CompetencyMatrixView({
     const coveragePercent = totalCells > 0 ? Math.round((covered / totalCells) * 100) : 0;
 
     return { totalCells, validity, documents, covered, notTaken, coveragePercent };
-  }, [personnel, columns, recordLookup, today]);
+  }, [activePersonnel, columns, recordLookup, today]);
 
   const filteredPersonnel = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return personnel.filter((person) => {
+      if (statusFilter !== 'all' && isActivePersonnel(person) !== (statusFilter === 'active')) return false;
       if (departmentFilter !== 'all' && person.department !== departmentFilter) {
         return false;
       }
@@ -161,6 +167,7 @@ export function CompetencyMatrixView({
         const matchesQuery =
           person.name.toLowerCase().includes(q) ||
           person.id.toLowerCase().includes(q) ||
+          (person.nik ?? '').toLowerCase().includes(q) ||
           person.role.toLowerCase().includes(q) ||
           person.department.toLowerCase().includes(q);
         if (!matchesQuery) return false;
@@ -178,7 +185,7 @@ export function CompetencyMatrixView({
 
       return true;
     });
-  }, [personnel, columns, recordLookup, searchQuery, departmentFilter, rowFilter, today]);
+  }, [personnel, columns, recordLookup, searchQuery, departmentFilter, statusFilter, rowFilter, today]);
 
   const columnCoverage = useMemo(() => {
     return columns.map((col) => {
@@ -193,11 +200,15 @@ export function CompetencyMatrixView({
 
   const handleExportCsv = () => {
     const escapeCsv = (value: string) => `"${value.replace(/"/g, '""')}"`;
+    // Excel drops leading zeros from plain digits in a CSV; a text formula keeps 070050 as is.
+    const nikCell = (nik = '') => (/^\d+$/.test(nik) ? `="${nik}"` : nik);
     const headers = [
       'Employee ID',
+      'NIK',
       'Personnel Name',
       'Role',
       'Department',
+      'Status',
       ...columns.flatMap((c) => [
         `${c.competency_code} - ${c.title} (Validity)`,
         `${c.competency_code} - ${c.title} (Valid Until)`,
@@ -215,7 +226,8 @@ export function CompetencyMatrixView({
           DOCUMENT_LABELS[getDocumentStatus(rec)],
         ];
       });
-      return [person.id, person.name, person.role, person.department, ...cells]
+      const status = PERSONNEL_STATUS_LABELS[isActivePersonnel(person) ? 'active' : 'inactive'];
+      return [person.id, nikCell(person.nik), person.name, person.role, person.department, status, ...cells]
         .map(escapeCsv)
         .join(',');
     });
@@ -259,7 +271,7 @@ export function CompetencyMatrixView({
         <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">Personnel (Y-Axis)</p>
           <p className="font-display text-2xl font-bold tabular-nums text-[#282F44] mt-1">
-            {personnel.length}
+            {activePersonnel.length}
           </p>
           <p className="text-xs text-slate-500 mt-0.5">Active workforce rows</p>
         </div>
@@ -335,6 +347,17 @@ export function CompetencyMatrixView({
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
           <select
+            aria-label="Filter by personnel status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | PersonnelStatus)}
+            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-[#282F44] focus:border-[#282F44] focus:outline-none focus:ring-2 focus:ring-[#E6AF2E]/35"
+          >
+            <option value="active">Active only</option>
+            <option value="inactive">Inactive only</option>
+            <option value="all">Active & inactive</option>
+          </select>
+
+          <select
             aria-label="Filter by department"
             value={departmentFilter}
             onChange={(e) => setDepartmentFilter(e.target.value)}
@@ -354,7 +377,7 @@ export function CompetencyMatrixView({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search worker name, ID, role..."
+              placeholder="Search worker name, ID, NIK, role..."
               className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-[#282F44] placeholder:text-slate-400 focus:border-[#282F44] focus:outline-none focus:ring-2 focus:ring-[#E6AF2E]/35"
             />
           </div>
@@ -458,7 +481,13 @@ export function CompetencyMatrixView({
                               className="font-semibold text-sm text-[#282F44] hover:text-[#8A640B] text-left truncate block"
                             >
                               {person.name}
+                              {!isActivePersonnel(person) && <InactiveBadge />}
                             </button>
+                            {person.nik && (
+                              <p className="text-[11px] text-slate-500 mt-0.5">
+                                NIK <span className="font-mono">{person.nik}</span>
+                              </p>
+                            )}
                             <p className="text-[11px] text-slate-500 mt-0.5 truncate">
                               <span className="font-mono">{person.id}</span> · {person.department || 'No department'}
                             </p>

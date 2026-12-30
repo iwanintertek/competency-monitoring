@@ -8,7 +8,9 @@ import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import EmbeddedPostgres from 'embedded-postgres';
+import { migratePersonnelNik } from '../server/migrations.js';
 
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n\u00ff\u0000', 'latin1');
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(Array.from({ length: 5000 }, (_, i) => i % 256)), Buffer.from([0xff, 0xd9])]);
@@ -257,4 +259,58 @@ test('the server enforces each role, and records who did what', async () => {
   const { rows } = await db.query("SELECT DISTINCT data->>'action' AS action, data->>'actor_role' AS role FROM audit_entries WHERE data->>'training_record_id' = ANY($1)", [[ownRecord, otherRecord]]);
   const seen = rows.map((row: { role: string; action: string }) => `${row.role} ${row.action}`);
   for (const entry of ['employee_self upload', 'supervisor replace', 'auditor view', 'auditor download', 'hr_admin upload']) assert.ok(seen.includes(entry), entry);
+});
+
+// ---------- NIK, status and migration ----------
+
+test('NIK is optional and unique, and editing a person leaves training and documents alone', async () => {
+  const add = async (fields: object) => postJson('/api/personnel', { role: 'Teknisi', ...fields });
+  const first = await (await add({ name: 'Nik Satu', nik: '070050' })).json();
+  assert.equal(first.nik, '070050');
+  assert.match(first.id, /^EMP-\d+$/);
+  assert.equal((await add({ name: 'Tanpa Nik A' })).status, 201);
+  const second = await (await add({ name: 'Tanpa Nik B' })).json();
+  const duplicate = await add({ name: 'Nik Dua', nik: ' 070050 ' });
+  assert.equal(duplicate.status, 409);
+  assert.match((await duplicate.json()).error, /NIK is already used/);
+
+  const { rows: [{ id: certification }] } = await db.query('SELECT id FROM certifications LIMIT 1');
+  const record = await (await postJson('/api/training-records', { personnelId: first.id, certificationId: certification, completedDate: '2025-11-18T00:00:00Z', expiryDate: null })).json();
+  await sendBulk(record.id, 'c.pdf', PDF);
+  const history = async () => (await db.query('SELECT (SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM training_records t) AS records, (SELECT jsonb_agg(to_jsonb(d) ORDER BY id) FROM documents d) AS documents')).rows[0];
+  const before = await history();
+  const put = (id: string, body: object) => call(`/api/personnel/${id}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await put(first.id, { ...first, id: 'EMP-1', nik: '070051', status: 'inactive' })).status, 200);
+  assert.equal((await put(second.id, { ...second, nik: '070051' })).status, 409);
+  assert.deepEqual(await history(), before);
+
+  const { personnel, records } = await (await call('/api/bootstrap')).json();
+  const saved = personnel.find((person: { id: string }) => person.id === first.id);
+  assert.deepEqual([saved.nik, saved.status], ['070051', 'inactive']);
+  const savedRecord = records.find((item: { id: string }) => item.id === record.id);
+  assert.deepEqual([savedRecord.employee_nik, savedRecord.personnel_status, Boolean(savedRecord.document)], ['070051', 'inactive', true]);
+});
+
+test('the migration backs up first, changes no rows, and does not run without a verified backup', async () => {
+  const pool = { query: db.query.bind(db), connect: async () => ({ query: db.query.bind(db), release: () => {} }) };
+  const saved = new Map<string, Buffer>();
+  const memory = { put: async (key: string, body: Buffer) => { saved.set(key, body); }, get: async (key: string) => saved.get(key) };
+  const run = (storage: object) => migratePersonnelNik({ pool, storage, log: () => {} } as Parameters<typeof migratePersonnelNik>[0]);
+  const hasIndex = async () => (await db.query("SELECT to_regclass('personnel_nik_unique') IS NOT NULL AS found")).rows[0].found;
+  const tables = ['personnel', 'certifications', 'training_records', 'documents', 'audit_entries', 'notifications', 'app_settings', 'app_users'];
+  const snapshot = async () => Object.fromEntries(await Promise.all(tables.map(async (table) => [table, (await db.query(`SELECT jsonb_agg(to_jsonb(t)) AS data FROM ${table} t`)).rows[0].data])));
+
+  await db.query('DROP INDEX personnel_nik_unique');
+  const before = await snapshot();
+  await assert.rejects(run({ ...memory, put: async () => { throw new Error('storage down'); } }), /storage down/);
+  await assert.rejects(run({ ...memory, get: async () => Buffer.from('damaged') }));
+  assert.equal(await hasIndex(), false);
+
+  saved.clear();
+  await run(memory);
+  assert.equal(await hasIndex(), true);
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual(JSON.parse(gunzipSync([...saved.values()][0]).toString('utf8')), before);
+  await run(memory);
+  assert.equal(saved.size, 1, 'a finished migration does not run again');
 });

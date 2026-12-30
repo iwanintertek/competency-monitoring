@@ -169,7 +169,8 @@ export function createHubRouter({ pool, hashPassword, onUserChanged = () => {} }
              EXISTS (SELECT 1 FROM documents d WHERE d.training_record_id = tr.id AND d.is_active AND d.deleted_at IS NULL) AS has_doc
         FROM training_records tr
         LEFT JOIN personnel p ON p.id = tr.personnel_id
-        LEFT JOIN certifications c ON c.id = tr.certification_id`);
+        LEFT JOIN certifications c ON c.id = tr.certification_id
+       WHERE COALESCE(p.data->>'status', 'active') <> 'inactive'`);
     const today = getToday();
     const days = (iso) => getDaysRemaining(iso, today);
     const withExpiry = rows.filter((r) => r.expiry && !Number.isNaN(Date.parse(r.expiry)));
@@ -177,7 +178,7 @@ export function createHubRouter({ pool, hashPassword, onUserChanged = () => {} }
     const expiring = withExpiry.filter((r) => getValidityStatus(r.expiry, today) === 'expiring').sort((a, b) => days(a.expiry) - days(b.expiry));
     const missing = rows.filter((r) => !r.has_doc);
     const [{ rows: pc }, { rows: nc }] = await Promise.all([
-      pool.query('SELECT count(*)::int AS n FROM personnel'),
+      pool.query('SELECT count(*)::int AS n FROM personnel WHERE COALESCE(data->>\'status\', \'active\') <> \'inactive\''),
       pool.query("SELECT count(*)::int AS n FROM notifications WHERE COALESCE((data->>'read')::boolean, false) = false"),
     ]);
     const lvl = (n, bad = 'warning') => (n > 0 ? bad : 'ok');
@@ -189,7 +190,7 @@ export function createHubRouter({ pool, hashPassword, onUserChanged = () => {} }
         { key: 'expiring', label: `Sertifikat habis ≤${EXPIRING_DAYS} hari`, value: expiring.length, level: lvl(expiring.length) },
         { key: 'missing_document', label: 'Training tanpa dokumen', value: missing.length, level: lvl(missing.length) },
         { key: 'records', label: 'Total catatan training', value: rows.length, level: 'info' },
-        { key: 'personnel', label: 'Jumlah personel', value: pc[0].n, level: 'info' },
+        { key: 'personnel', label: 'Jumlah personel aktif', value: pc[0].n, level: 'info' },
         { key: 'unread', label: 'Notifikasi belum dibaca', value: nc[0].n, level: lvl(nc[0].n, 'info') },
       ],
       highlights: [

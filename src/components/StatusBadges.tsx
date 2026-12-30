@@ -27,6 +27,14 @@ export function ValidityBadge({ expiryDate }: { expiryDate: string | null }) {
   );
 }
 
+export function InactiveBadge() {
+  return (
+    <span className="ml-2 inline-block rounded bg-slate-200 px-1.5 py-0.5 align-middle text-[11px] font-medium text-slate-600">
+      Inactive
+    </span>
+  );
+}
+
 export function DocumentBadge({ record }: { record: TrainingRecord }) {
   const status = getDocumentStatus(record);
   const Icon = status === 'attached' ? FileCheck2 : FileX2;

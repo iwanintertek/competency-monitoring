@@ -35,6 +35,7 @@ import {
   DocumentCategory,
   NavSection,
   PersonnelMember,
+  PersonnelStatus,
   StoragePolicyConfig,
   TrainingRecord,
   UserRole,
@@ -49,7 +50,8 @@ import {
   type DocumentStatus,
   type ValidityStatus,
 } from '../shared/certificate-status.js';
-import { DocumentBadge, ValidityBadge } from './components/StatusBadges';
+import { isActivePersonnel } from '../shared/personnel.js';
+import { DocumentBadge, InactiveBadge, ValidityBadge } from './components/StatusBadges';
 import {
   canUserPerformAction,
   formatDisplayDate,
@@ -147,6 +149,7 @@ export default function App() {
   const [validityFilter, setValidityFilter] = useState<ValidityFilter>('all');
   const [documentFilter, setDocumentFilter] = useState<DocumentFilter>('all');
   const [employeeFilter, setEmployeeFilter] = useState<string>('all');
+  const [personnelStatusFilter, setPersonnelStatusFilter] = useState<'all' | PersonnelStatus>('active');
 
   const [uploadModalState, setUploadModalState] = useState<{
     isOpen: boolean;
@@ -240,16 +243,19 @@ export default function App() {
 
 
   const today = getToday();
+  // Inactive people keep their data but are left out of every summary.
+  const activePersonnel = useMemo(() => personnelList.filter(isActivePersonnel), [personnelList]);
+  const activeRecords = useMemo(() => records.filter((rec) => rec.personnel_status !== 'inactive'), [records]);
   const summary = useMemo(() => {
-    const total = records.length;
+    const total = activeRecords.length;
     const validity = { valid: 0, expiring: 0, expired: 0, no_expiration: 0 };
     const documents = { attached: 0, missing: 0 };
-    for (const rec of records) {
+    for (const rec of activeRecords) {
       validity[getValidityStatus(rec.expiry_date, today)] += 1;
       documents[getDocumentStatus(rec)] += 1;
     }
     return { total, validity, documents };
-  }, [records, today]);
+  }, [activeRecords, today]);
 
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -257,6 +263,7 @@ export default function App() {
       if (employeeFilter !== 'all' && rec.personnel_id !== employeeFilter) {
         return false;
       }
+      if (personnelStatusFilter !== 'all' && (rec.personnel_status ?? 'active') !== personnelStatusFilter) return false;
       if (validityFilter !== 'all' && getValidityStatus(rec.expiry_date, today) !== validityFilter) return false;
       if (documentFilter !== 'all' && getDocumentStatus(rec) !== documentFilter) return false;
 
@@ -264,13 +271,14 @@ export default function App() {
       return (
         rec.employee_name.toLowerCase().includes(q) ||
         rec.personnel_id.toLowerCase().includes(q) ||
+        (rec.employee_nik ?? '').toLowerCase().includes(q) ||
         rec.training_title.toLowerCase().includes(q) ||
         rec.competency_code.toLowerCase().includes(q) ||
         rec.id.toLowerCase().includes(q) ||
         (rec.document?.original_filename.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [records, employeeFilter, validityFilter, documentFilter, searchQuery, today]);
+  }, [records, employeeFilter, personnelStatusFilter, validityFilter, documentFilter, searchQuery, today]);
 
   const viewerRecord = useMemo(
     () => records.find((r) => r.id === viewerRecordId) ?? null,
@@ -278,6 +286,14 @@ export default function App() {
   );
 
   const unreadNotificationCount = notifications.filter((n) => !n.read).length;
+
+  const inspectEmployee = (employeeId: string) => {
+    setEmployeeFilter(employeeId);
+    setPersonnelStatusFilter('all');
+    setValidityFilter('all');
+    setDocumentFilter('all');
+    setActiveSection('training');
+  };
 
   const handleOpenUploadModal = (
     mode: 'upload' | 'replace',
@@ -511,9 +527,9 @@ export default function App() {
 
               <div className="rounded-xl border border-slate-200 bg-slate-200 grid grid-cols-2 lg:grid-cols-4 gap-px overflow-hidden">
                 <div className="bg-white p-4 sm:p-5">
-                  <p className="text-xs font-medium text-slate-500">Total Personnel</p>
+                  <p className="text-xs font-medium text-slate-500">Active Personnel</p>
                   <p className="font-display text-2xl font-bold tabular-nums text-[#282F44] mt-1">
-                    {personnelList.length}
+                    {activePersonnel.length}
                   </p>
                 </div>
                 <div className="bg-white p-4 sm:p-5">
@@ -551,6 +567,17 @@ export default function App() {
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                   <select
+                    aria-label="Filter by personnel status"
+                    value={personnelStatusFilter}
+                    onChange={(e) => setPersonnelStatusFilter(e.target.value as 'all' | PersonnelStatus)}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-[#282F44] focus:border-[#282F44] focus:outline-none focus:ring-2 focus:ring-[#E6AF2E]/35"
+                  >
+                    <option value="active">Active only</option>
+                    <option value="inactive">Inactive only</option>
+                    <option value="all">Active & inactive</option>
+                  </select>
+
+                  <select
                     aria-label="Filter by employee"
                     value={employeeFilter}
                     onChange={(e) => setEmployeeFilter(e.target.value)}
@@ -570,7 +597,7 @@ export default function App() {
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search course, employee, filename..."
+                      placeholder="Search course, employee, NIK, filename..."
                       className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-[#282F44] placeholder:text-slate-400 focus:border-[#282F44] focus:outline-none focus:ring-2 focus:ring-[#E6AF2E]/35"
                     />
                   </div>
@@ -632,9 +659,11 @@ export default function App() {
                               <td className="py-3.5 px-4 whitespace-nowrap">
                                 <p className="font-semibold text-slate-900 text-sm">
                                   {rec.employee_name}
+                                  {rec.personnel_status === 'inactive' && <InactiveBadge />}
                                 </p>
                                 <p className="text-slate-500 mt-0.5">
                                   <span className="font-mono">{rec.personnel_id}</span> ·{' '}
+                                  {rec.employee_nik && <>NIK <span className="font-mono">{rec.employee_nik}</span> · </>}
                                   {rec.department || 'No department'}
                                 </p>
                               </td>
@@ -820,19 +849,14 @@ export default function App() {
               onUploadNewCell={(personnelId, certificationId) =>
                 handleOpenUploadModal('upload', null, personnelId, certificationId)
               }
-              onInspectEmployee={(employeeId) => {
-                setEmployeeFilter(employeeId);
-                setValidityFilter('all');
-                setDocumentFilter('all');
-                setActiveSection('training');
-              }}
+              onInspectEmployee={inspectEmployee}
             />
           )}
 
           {activeSection === 'certifications' && (
             <CertificationCatalogView
               catalog={certificationCatalog}
-              personnel={personnelList}
+              personnel={activePersonnel}
               records={records}
               currentRole={currentRole}
               onAddCertification={async (item) => {
@@ -872,16 +896,11 @@ export default function App() {
           {activeSection === 'participants' && (
             <TrainingParticipantsView
               catalog={certificationCatalog}
-              records={records}
-              personnel={personnelList}
+              records={activeRecords}
+              personnel={activePersonnel}
               currentRole={currentRole}
               onViewDocument={handleViewDocument}
-              onInspectEmployee={(employeeId) => {
-                setEmployeeFilter(employeeId);
-                setValidityFilter('all');
-                setDocumentFilter('all');
-                setActiveSection('training');
-              }}
+              onInspectEmployee={inspectEmployee}
               onAssignMissingTraining={async ({
                 certification,
                 personnelId,
@@ -906,11 +925,14 @@ export default function App() {
               catalog={certificationCatalog}
               currentRole={currentRole}
               onAddPersonnel={async (draft) => {
-                try {
-                  const created = await apiRequest('/api/personnel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) }) as PersonnelMember;
-                  await loadData();
-                  showToast(`Added ${created.name} (${created.id}) to Personnel Directory.`, 'success');
-                } catch (error) { showToast(error instanceof Error ? error.message : 'Could not add personnel.', 'error'); }
+                const created = await apiRequest('/api/personnel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) }) as PersonnelMember;
+                await loadData();
+                showToast(`Added ${created.name} (${created.id}) to Personnel Directory.`, 'success');
+              }}
+              onUpdatePersonnel={async (personId, draft) => {
+                const updated = await apiRequest(`/api/personnel/${encodeURIComponent(personId)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) }) as PersonnelMember;
+                await loadData();
+                showToast(`Updated ${updated.name} (${updated.id}).`, 'success');
               }}
               onDeletePersonnel={async (personId) => {
                 try {
@@ -922,12 +944,7 @@ export default function App() {
                   throw error;
                 }
               }}
-              onInspectEmployeeRecords={(employeeId) => {
-                setEmployeeFilter(employeeId);
-                setValidityFilter('all');
-                setDocumentFilter('all');
-                setActiveSection('training');
-              }}
+              onInspectEmployeeRecords={inspectEmployee}
             />
           )}
 

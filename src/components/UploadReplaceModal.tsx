@@ -22,6 +22,7 @@ import {
 
 interface NewPersonDraft {
   name: string;
+  nik: string;
   role: string;
   department: string;
   location: string;
@@ -87,6 +88,7 @@ export function UploadReplaceModal({
     personnel[0]?.id ?? ''
   );
   const [newPersonName, setNewPersonName] = useState('');
+  const [newPersonNik, setNewPersonNik] = useState('');
   const [newPersonRole, setNewPersonRole] = useState('');
   const [newPersonDept, setNewPersonDept] = useState('Field Operations');
   const [newPersonLocation, setNewPersonLocation] = useState('Jakarta Site');
@@ -145,6 +147,7 @@ export function UploadReplaceModal({
     }
 
     setNewPersonName('');
+    setNewPersonNik('');
     setNewPersonRole('');
     setNewPersonDept('Field Operations');
     setNewPersonLocation('Jakarta Site');
@@ -302,6 +305,7 @@ export function UploadReplaceModal({
       newPerson: isAddingNewPerson
         ? {
             name: newPersonName.trim(),
+            nik: newPersonNik.trim(),
             role: newPersonRole.trim(),
             department: newPersonDept.trim() || 'Field Operations',
             location: newPersonLocation.trim() || 'Jakarta Site',
@@ -389,7 +393,7 @@ export function UploadReplaceModal({
                 >
                   {personnel.map((person) => (
                     <option key={person.id} value={person.id}>
-                      {person.name} ({person.id}) — {person.department || 'No department'}
+                      {person.name} ({person.id}) — {person.department || 'No department'}{person.status === 'inactive' ? ' (Inactive)' : ''}
                     </option>
                   ))}
                 </select>
@@ -435,7 +439,21 @@ export function UploadReplaceModal({
           </div>
 
           {isAddingNewPerson && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-lg border border-[#E6AF2E] bg-[#F5D061]/15 p-3.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-[#E6AF2E] bg-[#F5D061]/15 p-3.5">
+              <div>
+                <label htmlFor="upload-new-nik" className="block text-xs font-medium text-[#282F44] mb-1">
+                  NIK (Optional)
+                </label>
+                <input
+                  id="upload-new-nik"
+                  type="text"
+                  maxLength={50}
+                  value={newPersonNik}
+                  onChange={(e) => setNewPersonNik(e.target.value)}
+                  placeholder="e.g. 070050"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-[#282F44] focus:border-[#282F44] focus:outline-none"
+                />
+              </div>
               <div>
                 <label className="block text-xs font-medium text-[#282F44] mb-1">
                   Role / Position

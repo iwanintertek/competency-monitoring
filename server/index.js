@@ -17,7 +17,9 @@ import {
 import { parseWorkbook, planImport, summarize, buildTemplate } from './excel-import.js';
 import { attachCertificate, buildManifestTemplate, matchManifest, parseManifest, UploadError } from './bulk-upload.js';
 import { createHubRouter } from './hub-api.js';
+import { migratePersonnelNik, NIK_INDEX } from './migrations.js';
 import { canManageRecords, canUserPerformAction } from '../shared/permissions.js';
+import { isActivePersonnel } from '../shared/personnel.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -306,7 +308,7 @@ async function getBootstrap() {
       pool.query('SELECT data FROM notifications ORDER BY timestamp DESC LIMIT 500'),
       pool.query("SELECT value FROM app_settings WHERE key='storage_policy'"),
     ]);
-  const personnel = peopleResult.rows.map((row) => row.data);
+  const personnel = peopleResult.rows.map((row) => ({ ...row.data, nik: row.data.nik || '', status: isActivePersonnel(row.data) ? 'active' : 'inactive' }));
   const certs = new Map(catalogResult.rows.map((row) => [row.data.id, row.data]));
   const people = new Map(personnel.map((person) => [person.id, person]));
   const documentsByRecord = new Map();
@@ -330,7 +332,9 @@ async function getBootstrap() {
       ...row.data,
       employee_name: person?.name || row.data.employee_name,
       employee_role: person?.role || row.data.employee_role,
-      department: person?.department || row.data.department,
+      department: person?.department ?? row.data.department,
+      employee_nik: person?.nik || '',
+      personnel_status: person?.status || 'active',
       training_title: cert?.title || row.data.training_title,
       training_provider: cert?.provider || row.data.training_provider,
       competency_code: cert?.competency_code || row.data.competency_code,
@@ -498,12 +502,24 @@ function requireUploader(req, res, next) {
 /** Finds a document with its record and the person's current department, which the access rules depend on. */
 async function findDocument(documentId, activeOnly = false) {
   const { rows } = await pool.query(
-    `SELECT d.s3_key, d.data, r.data AS record_data, r.personnel_id, COALESCE(NULLIF(p.data->>'department',''), r.data->>'department') AS department
+    `SELECT d.s3_key, d.data, r.data AS record_data, r.personnel_id, COALESCE(p.data->>'department', r.data->>'department') AS department
        FROM documents d JOIN training_records r ON r.id=d.training_record_id JOIN personnel p ON p.id=r.personnel_id
       WHERE d.id=$1 AND d.deleted_at IS NULL${activeOnly ? ' AND d.is_active=TRUE' : ''}`,
     [documentId],
   );
   return rows[0];
+}
+
+/** Keeps only known personnel fields, trimmed. Returns { error } when something is invalid. */
+function readPersonInput(input) {
+  const text = (value) => String(value ?? '').trim();
+  const person = {
+    name: text(input?.name), nik: text(input?.nik), role: text(input?.role), department: text(input?.department),
+    email: text(input?.email), location: text(input?.location), status: input?.status === 'inactive' ? 'inactive' : 'active',
+  };
+  if (!person.name || !person.role) return { error: 'Name and role are required.' };
+  if (person.nik.length > 50) return { error: 'NIK can be at most 50 characters.' };
+  return { person };
 }
 
 app.get('/api/users', requireAdmin, async (_req, res, next) => {
@@ -546,12 +562,23 @@ app.get('/api/bootstrap', async (_req, res, next) => {
 
 app.post('/api/personnel', requireRecordManager, async (req, res, next) => {
   try {
-    const { name, role, department, email, location } = req.body || {};
-    if (!name?.trim() || !role?.trim()) return res.status(400).json({ error: 'Name and role are required.' });
+    const { person: input, error } = readPersonInput(req.body);
+    if (error) return res.status(400).json({ error });
     const { rows } = await pool.query("SELECT COALESCE(MAX((substring(id from 5))::int), 1200) + 1 AS next_id FROM personnel WHERE id ~ '^EMP-[0-9]+$'");
-    const person = { id: `EMP-${rows[0].next_id}`, name: name.trim(), role: role.trim(), department: department?.trim() || 'Field Operations', email: email?.trim() || '', location: location?.trim() || 'Jakarta Site' };
+    const person = { id: `EMP-${rows[0].next_id}`, ...input, department: input.department || 'Field Operations', location: input.location || 'Jakarta Site' };
     await pool.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
     res.status(201).json(person);
+  } catch (error) { next(error); }
+});
+
+// Changes the person only. Training records and documents keep pointing to the same Employee ID.
+app.put('/api/personnel/:personnelId', requireAdmin, async (req, res, next) => {
+  try {
+    const { person, error } = readPersonInput(req.body);
+    if (error) return res.status(400).json({ error });
+    const { rows } = await pool.query('UPDATE personnel SET data = data || $2::jsonb WHERE id=$1 RETURNING data', [req.params.personnelId, person]);
+    if (!rows.length) return res.status(404).json({ error: 'Personnel not found.' });
+    res.json(rows[0].data);
   } catch (error) { next(error); }
 });
 
@@ -660,7 +687,9 @@ app.post('/api/documents/upload', requireUploader, upload.single('file'), async 
     if (payload.newPerson) {
       if (!canManageRecords(req.user.role)) return res.status(403).json(FORBIDDEN);
       const result = await pool.query("SELECT COALESCE(MAX((substring(id from 5))::int), 1200) + 1 AS next_id FROM personnel WHERE id ~ '^EMP-[0-9]+$'");
-      person = { ...payload.newPerson, id: `EMP-${result.rows[0].next_id}` };
+      const { person: input, error } = readPersonInput(payload.newPerson);
+      if (error) return res.status(400).json({ error });
+      person = { id: `EMP-${result.rows[0].next_id}`, ...input };
     } else {
       const personResult = await pool.query('SELECT data FROM personnel WHERE id=$1', [payload.personnelId]);
       person = personResult.rows[0]?.data;
@@ -687,7 +716,7 @@ app.post('/api/documents/upload', requireUploader, upload.single('file'), async 
 
     const oldResult = await pool.query('SELECT id,s3_key,data FROM documents WHERE training_record_id=$1 AND is_active=TRUE', [record.id]);
     const prior = oldResult.rows[0];
-    const access = { personnel_id: person.id, department: person.department || record.department };
+    const access = { personnel_id: person.id, department: person.department ?? record.department };
     if (!payload.newPerson && !canUserPerformAction(req.user.role, prior ? 'replace' : 'upload', access)) return res.status(403).json(FORBIDDEN);
     const docId = `DOC-${crypto.randomUUID()}`;
     const safeName = req.file.originalname.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(-120) || 'document';
@@ -904,6 +933,7 @@ app.post('/api/import/excel', requireAdmin, excelUpload.single('file'), async (r
 // ---------- Bulk Upload Certificates ----------
 const storage = {
   put: (key, body, contentType, metadata) => s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType, Metadata: metadata })),
+  get: async (key) => Buffer.from(await (await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }))).Body.transformToByteArray()),
   remove: (key) => deleteStoredObjects([key]),
 };
 
@@ -967,6 +997,7 @@ app.use(express.static(path.join(__dirname, '../dist'), { index: false, maxAge: 
 app.get('*', (_req, res) => res.sendFile(path.join(__dirname, '../dist/index.html')));
 
 app.use((error, req, res, _next) => {
+  if (error?.code === '23505' && error.constraint === NIK_INDEX && !res.headersSent) return res.status(409).json({ error: 'That NIK is already used by another person.' });
   if (error instanceof UploadError && !res.headersSent) return res.status(error.status).json({ error: error.message, code: error.code });
   logError(`Request ${req.id} failed: ${req.method} ${req.originalUrl} (user ${req.user?.userId || 'none'})`, error);
   if (res.headersSent) return;
@@ -981,6 +1012,10 @@ async function start() {
   requireAdminSetup();
   await pool.query('SELECT 1');
   await ensureSchema();
+  await migratePersonnelNik({
+    pool,
+    storage: { ...storage, put: async (...args) => { await ensureBucket(); return storage.put(...args); } },
+  });
   await ensureInitialAdmin();
   await seedInitialData();
   try {
