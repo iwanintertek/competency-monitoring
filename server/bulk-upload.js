@@ -162,11 +162,12 @@ export async function attachCertificate({ pool, storage, policy, makeAudit, acto
   const documentId = `DOC-${crypto.randomUUID()}`;
   const safeName = fileName.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(-120) || 'document';
   const key = `personnel/${found.personnel_id}/training/${recordId}/${crypto.randomUUID()}-${safeName}`;
-  await storage.put(key, buffer, mimeType, { 'document-id': documentId, 'personnel-id': found.personnel_id, 'training-record-id': recordId });
 
   let keepObject = false;
+  let committing = false;
   let client;
   try {
+    await storage.put(key, buffer, mimeType, { 'document-id': documentId, 'personnel-id': found.personnel_id, 'training-record-id': recordId });
     client = await pool.connect();
     await client.query('BEGIN');
     // The row lock makes parallel or repeated requests for one record run one after another.
@@ -188,12 +189,20 @@ export async function attachCertificate({ pool, storage, policy, makeAudit, acto
     await client.query('INSERT INTO documents (id,training_record_id,s3_key,is_active,data) VALUES ($1,$2,$3,TRUE,$4)', [documentId, recordId, key, document]);
     const audit = makeAudit({ action: prior ? 'replace' : 'upload', document, record, notes: `Bulk upload: ${prior ? 'replaced with' : 'uploaded'} ${fileName}`, actor });
     await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id, audit.timestamp, audit]);
-    // If the connection drops during COMMIT the document may exist, so its file must not be removed.
-    keepObject = true;
+    committing = true;
     await client.query('COMMIT');
+    keepObject = true;
     return { result: prior ? 'replaced' : 'uploaded', recordId, documentId };
   } catch (error) {
     await client?.query('ROLLBACK').catch(() => {});
+    if (committing) {
+      // The connection failed during COMMIT, so the document may or may not exist. Keep the file until that is known;
+      // taking the row lock first waits for the unfinished transaction.
+      keepObject = true;
+      await pool.query('SELECT id FROM training_records WHERE id=$1 FOR UPDATE', [recordId]);
+      const { rows } = await pool.query('SELECT id FROM documents WHERE id=$1', [documentId]);
+      keepObject = rows.length > 0;
+    }
     throw error;
   } finally {
     client?.release();

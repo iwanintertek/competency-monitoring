@@ -261,6 +261,29 @@ async function seedInitialData() {
   }
 }
 
+/** Logs everything needed to diagnose a failure. Fields are picked by hand because storage errors can carry the access key. */
+function logError(context, error) {
+  const metadata = error?.$metadata;
+  const details = {
+    name: error?.name, code: error?.code ?? error?.Code, detail: error?.detail, constraint: error?.constraint,
+    storageStatus: metadata?.httpStatusCode, storageRequestId: metadata?.requestId, storageAttempts: metadata?.attempts,
+  };
+  console.error(`${context}\n  ${JSON.stringify(details)}\n  ${error?.stack || error}${error?.cause ? `\n  Cause: ${error.cause?.stack || error.cause}` : ''}`);
+}
+
+/** Proves at startup that this server can write, read and delete, not only that the bucket exists. */
+async function checkStorage() {
+  await ensureBucket();
+  const target = { Bucket: bucket, Key: `health/${crypto.randomUUID()}` };
+  try {
+    await s3.send(new PutObjectCommand({ ...target, Body: Buffer.from('ok') }));
+    const object = await s3.send(new GetObjectCommand(target));
+    if (await object.Body.transformToString() !== 'ok') throw new Error('Storage returned different content than was written.');
+  } finally {
+    await s3.send(new DeleteObjectCommand(target));
+  }
+}
+
 async function ensureBucket() {
   try {
     await s3.send(new HeadBucketCommand({ Bucket: bucket }));
@@ -383,12 +406,17 @@ async function deleteStoredObjects(keys) {
     } catch (error) {
       const status = error?.$metadata?.httpStatusCode;
       if (status === 404 || error?.name === 'NoSuchKey' || error?.name === 'NotFound') continue;
-      console.error(`Storage cleanup failed for ${key}:`, error?.name || '', error?.message || error);
+      logError(`Storage cleanup failed for ${key}`, error);
     }
   }
 }
 
 app.disable('x-powered-by');
+app.use((req, res, next) => {
+  req.id = crypto.randomUUID().slice(0, 8);
+  res.setHeader('X-Request-Id', req.id);
+  next();
+});
 // Command Center connector (enabled when HUB_KEY is set). Mounted before express.json: it needs the raw body for HMAC.
 app.use('/hub-api', createHubRouter({ pool, hashPassword, onUserChanged: (id) => userStatusCache.delete(id) }));
 
@@ -606,7 +634,6 @@ app.post('/api/documents/upload', upload.single('file'), async (req, res, next) 
     if (payload.newPerson) {
       const result = await pool.query("SELECT COALESCE(MAX((substring(id from 5))::int), 1200) + 1 AS next_id FROM personnel WHERE id ~ '^EMP-[0-9]+$'");
       person = { id: `EMP-${result.rows[0].next_id}`, ...payload.newPerson };
-      await pool.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
     } else {
       const personResult = await pool.query('SELECT data FROM personnel WHERE id=$1', [payload.personnelId]);
       person = personResult.rows[0]?.data;
@@ -629,7 +656,6 @@ app.post('/api/documents/upload', upload.single('file'), async (req, res, next) 
       if (!certification) return res.status(400).json({ error: 'Certification was not found.' });
       const id = `TRN-${new Date().getUTCFullYear()}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
       record = { id, personnel_id: person.id, employee_name: person.name, employee_role: person.role, department: person.department, training_title: certification.title, training_provider: certification.provider, competency_code: certification.competency_code, completed_date: payload.completedDate, expiry_date: payload.expiryDate || null, document: null, previous_versions: [] };
-      await pool.query('INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4)', [id, person.id, certification.id, record]);
     }
 
     const oldResult = await pool.query('SELECT id,s3_key,data FROM documents WHERE training_record_id=$1 AND is_active=TRUE', [record.id]);
@@ -643,6 +669,9 @@ app.post('/api/documents/upload', upload.single('file'), async (req, res, next) 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      // New people and records are saved together with the document, so a storage failure leaves nothing behind.
+      if (payload.newPerson) await client.query('INSERT INTO personnel (id,data) VALUES ($1,$2)', [person.id, person]);
+      if (!recordResult?.rows.length) await client.query('INSERT INTO training_records (id,personnel_id,certification_id,data) VALUES ($1,$2,$3,$4)', [record.id, person.id, certification.id, record]);
       if (prior) await client.query('UPDATE documents SET is_active=FALSE WHERE id=$1', [prior.id]);
       await client.query('INSERT INTO documents (id,training_record_id,s3_key,is_active,data) VALUES ($1,$2,$3,TRUE,$4)', [docId, record.id, uploadedKey, document]);
       record = { ...record, completed_date: payload.completedDate || record.completed_date, expiry_date: payload.expiryDate || record.expiry_date };
@@ -908,13 +937,13 @@ app.get('*', (_req, res) => res.sendFile(path.join(__dirname, '../dist/index.htm
 
 app.use((error, req, res, _next) => {
   if (error instanceof UploadError && !res.headersSent) return res.status(error.status).json({ error: error.message, code: error.code });
-  const message = error?.message || 'Internal server error.';
-  console.error(`Request failed: ${req.method} ${req.originalUrl} -> ${error?.name || 'Error'}${error?.code ? ` (${error.code})` : ''}: ${message}`);
+  logError(`Request ${req.id} failed: ${req.method} ${req.originalUrl} (user ${req.user?.userId || 'none'})`, error);
   if (res.headersSent) return;
   if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
     return res.status(413).json({ error: 'File exceeds the upload limit.' });
   }
-  res.status(500).json({ error: 'The request could not be completed.' });
+  const reference = req.user?.role === 'hr_admin' ? ` Request ID: ${req.id}` : '';
+  res.status(500).json({ error: `The request could not be completed.${reference}`, requestId: req.id });
 });
 
 async function start() {
@@ -924,11 +953,11 @@ async function start() {
   await ensureInitialAdmin();
   await seedInitialData();
   try {
-    await ensureBucket();
+    await checkStorage();
+    console.log(`Storage check passed: ${process.env.RUSTFS_ENDPOINT}, bucket ${bucket} (write, read, delete).`);
   } catch (error) {
     // Keep serving (records can still be listed and deleted); file upload/download will fail until storage is fixed.
-    const status = error?.$metadata?.httpStatusCode;
-    console.error(`RustFS bucket check failed (HTTP ${status ?? 'n/a'}, ${error?.name || 'Error'}): check RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY.`);
+    logError(`Storage check failed for ${process.env.RUSTFS_ENDPOINT}, bucket ${bucket}: check RUSTFS_ENDPOINT, RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY`, error);
   }
   app.listen(PORT, '0.0.0.0', () => console.log(`Competency Monitoring listening on ${PORT}`));
 }

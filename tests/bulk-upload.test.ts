@@ -100,6 +100,7 @@ function createServer({ failCommit = false } = {}) {
       return { rows: params[0] === 'TRN-1' ? [{ data: { id: 'TRN-1', personnel_id: 'EMP-1' }, personnel_id: 'EMP-1', person: { name: 'Budi' }, certification: { title: 'K3', provider: 'Kemnaker' } }] : [] };
     }
     if (sql.startsWith('SELECT id,data FROM documents')) return { rows: documents.filter((doc) => doc.active) };
+    if (sql.startsWith('SELECT id FROM documents')) return { rows: documents.filter((doc) => doc.id === params[0]) };
     if (sql.startsWith('SELECT id FROM training_records')) return { rows: [{ id: params[0] }] };
     if (sql === 'BEGIN' || sql === 'ROLLBACK') pending = [];
     else if (sql === 'COMMIT') {

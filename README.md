@@ -39,4 +39,6 @@ Admins can add application accounts from **User Management** with a password of 
 
 Dokploy provisions the PostgreSQL resource in the `production` environment and injects its connection string, RustFS endpoint and credentials, and generated admin login into the application's environment. The local `.env.dokploy` file contains deployment credentials and is ignored by Git; never commit it. `.env.example` contains placeholders for local development only.
 
+`RUSTFS_ENDPOINT` must use the unique container name of this app's RustFS (`http://inve-infra-o8rn9s-rustfs-1:9000`), not `http://rustfs:9000`: many projects on `dokploy-network` share the alias `rustfs`, so that name can reach another project's storage. At startup the server writes, reads and deletes a small object and logs `Storage check passed` or `Storage check failed`. Failed requests are logged in full under the request ID that admins see in the error message.
+
 The first database initialization imports personnel, catalog, and training metadata from the sample data. The old sample certificate files were not present as real files, so they are initialized as missing documents. New uploads are stored in RustFS.
