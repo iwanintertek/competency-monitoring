@@ -12,6 +12,7 @@ import {
   TrainingRecord,
   UserRole,
 } from '../types/training';
+import { canManageRecords } from '../../shared/permissions.js';
 import { getToday } from '../../shared/certificate-status.js';
 import { DocumentBadge, ValidityBadge } from './StatusBadges';
 import {
@@ -96,7 +97,7 @@ export function TrainingParticipantsView({
   const [trainingQuery, setTrainingQuery] = useState('');
   const [personnelQuery, setPersonnelQuery] = useState('');
 
-  const canAssign = currentRole === 'hr_admin' || currentRole === 'supervisor';
+  const canAssign = canManageRecords(currentRole);
 
   const trainingOptions: TrainingOption[] = useMemo(() => {
     const map = new Map<string, TrainingOption>();

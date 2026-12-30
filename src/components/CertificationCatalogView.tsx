@@ -16,6 +16,7 @@ import {
   TrainingRecord,
   UserRole,
 } from '../types/training';
+import { canManageRecords } from '../../shared/permissions.js';
 import { getToday } from '../../shared/certificate-status.js';
 import {
   calculateValidUntilDate,
@@ -63,7 +64,7 @@ export function CertificationCatalogView({
   onDeleteCertification,
   onAssignToPersonnel,
 }: CertificationCatalogViewProps) {
-  const canManageCatalog = currentRole === 'hr_admin' || currentRole === 'supervisor';
+  const canManageCatalog = canManageRecords(currentRole);
   const canDeleteCatalog = currentRole === 'hr_admin';
 
   const [title, setTitle] = useState('');

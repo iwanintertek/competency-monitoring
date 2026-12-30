@@ -6,6 +6,7 @@ import {
   TrainingRecord,
   UserRole,
 } from '../types/training';
+import { canManageRecords } from '../../shared/permissions.js';
 import { formatFileSize } from '../utils/fileHelpers';
 
 interface PersonnelDirectoryViewProps {
@@ -27,7 +28,7 @@ export function PersonnelDirectoryView({
   onDeletePersonnel,
   onInspectEmployeeRecords,
 }: PersonnelDirectoryViewProps) {
-  const canAdd = currentRole === 'hr_admin' || currentRole === 'supervisor';
+  const canAdd = canManageRecords(currentRole);
   const [showAddModal, setShowAddModal] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<PersonnelMember | null>(null);
   const [deleting, setDeleting] = useState(false);

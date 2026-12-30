@@ -14,6 +14,7 @@ import {
   TrainingRecord,
   UserRole,
 } from '../types/training';
+import { SELF_EMPLOYEE_ID } from '../../shared/permissions.js';
 import {
   DOCUMENT_LABELS,
   EXPIRING_DAYS,
@@ -475,7 +476,7 @@ export function CompetencyMatrixView({
                           const canCreateForPerson =
                             currentRole === 'hr_admin' ||
                             currentRole === 'supervisor' ||
-                            (currentRole === 'employee_self' && person.id === 'EMP-1042');
+                            (currentRole === 'employee_self' && person.id === SELF_EMPLOYEE_ID);
 
                           return (
                             <td

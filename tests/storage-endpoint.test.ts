@@ -60,8 +60,8 @@ const freePort = () => new Promise<number>((resolve) => {
   });
 });
 
-const call = (url: string, init: RequestInit = {}) => fetch(base + url, { ...init, headers: { ...init.headers, cookie } });
-const postJson = (url: string, body: unknown) => call(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const call = (url: string, init: RequestInit = {}, as = cookie) => fetch(base + url, { ...init, headers: { ...init.headers, cookie: as } });
+const postJson = (url: string, body: unknown, as = cookie) => call(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, as);
 
 function sendBulk(recordId: string, fileName: string, content: Buffer) {
   const body = new FormData();
@@ -188,4 +188,73 @@ test('single upload saves no new person or training record when storage fails', 
   storageMode = 'ok';
   assert.equal((await send()).status, 201);
   assert.deepEqual(await databaseCounts(), { personnel: counts.personnel + 1, records: counts.records + 1, documents: counts.documents + 1, audits: counts.audits + 1 });
+});
+
+// ---------- Access rules ----------
+
+test('the server enforces each role, and records who did what', async () => {
+  const signIn = async (role: string) => {
+    await postJson('/api/users', { username: role, name: `Akun ${role}`, password: 'test-password', role });
+    const response = await postJson('/api/auth/login', { username: role, password: 'test-password' });
+    return response.headers.get('set-cookie')!.split(';')[0];
+  };
+  const [supervisor, employee, auditor] = [await signIn('supervisor'), await signIn('employee_self'), await signIn('auditor')];
+
+  const { rows: [{ data: certification }] } = await db.query('SELECT data FROM certifications LIMIT 1');
+  const people: { id: string; department: string }[] = (await db.query('SELECT data FROM personnel')).rows.map((row: { data: unknown }) => row.data);
+  const own = people.find((person) => person.id === 'EMP-1042')!; // Field Operations, and the "own" employee
+  const other = people.find((person) => person.department && person.department !== 'Field Operations')!;
+  const newRecord = (person: { id: string }, as?: string) =>
+    postJson('/api/training-records', { personnelId: person.id, certificationId: certification.id, completedDate: '2025-11-18T00:00:00Z', expiryDate: null }, as);
+  const ownRecord = (await (await newRecord(own)).json()).id;
+  const otherRecord = (await (await newRecord(other)).json()).id;
+  const send = (as: string, payload: object) => {
+    const body = new FormData();
+    body.append('file', new Blob([new Uint8Array(PDF)]), 'a.pdf');
+    body.append('payload', JSON.stringify({ certification, completedDate: '2025-11-18T00:00:00Z', category: 'Training Certificate', ...payload }));
+    return call('/api/documents/upload', { method: 'POST', body }, as);
+  };
+  const toOwn = { recordId: ownRecord, personnelId: own.id };
+  const toOther = { recordId: otherRecord, personnelId: other.id };
+  const newPerson = { newPerson: { name: 'Baru', role: 'Teknisi', department: '' } };
+
+  // Everything here must be refused and must change nothing.
+  const [objects, counts] = [await storedObjects(), await databaseCounts()];
+  const refused: [string, Promise<Response>][] = [
+    ['auditor uploads', send(auditor, toOwn)],
+    ['employee uploads for someone else', send(employee, toOther)],
+    ['employee adds a person by uploading', send(employee, newPerson)],
+    ['supervisor uploads for another department', send(supervisor, toOther)],
+    ...[auditor, employee].flatMap((as): [string, Promise<Response>][] => [
+      ['add personnel', postJson('/api/personnel', { name: 'X', role: 'Y' }, as)],
+      ['add certification', postJson('/api/certifications', { competency_code: 'X', title: 'X', provider: 'X' }, as)],
+      ['add training record', newRecord(own, as)],
+    ]),
+  ];
+  for (const [what, response] of refused) assert.equal((await response).status, 403, what);
+  assert.equal(await storedObjects(), objects);
+  assert.deepEqual(await databaseCounts(), counts);
+
+  // Allowed work still works.
+  assert.equal((await postJson('/api/personnel', { name: 'Dari Supervisor', role: 'Teknisi' }, supervisor)).status, 201);
+  assert.equal((await newRecord(other, supervisor)).status, 201);
+  assert.equal((await send(employee, toOwn)).status, 201);
+  assert.equal((await send(employee, toOwn)).status, 403, 'employee may not replace');
+  assert.equal((await send(supervisor, toOwn)).status, 201);
+  const upload = await sendBulk(otherRecord, 'b.pdf', PDF);
+  const { documentId } = await upload.json();
+
+  // Reading: supervisors and auditors may read all documents, employees only their own.
+  const read = (as: string, id: string) => Promise.all([
+    call(`/api/documents/${id}/content`, {}, as), call(`/api/documents/${id}/download`, {}, as), call(`/api/audit/view/${id}`, { method: 'POST' }, as),
+  ]).then((responses) => responses.map((response) => response.status));
+  const { rows: [{ id: ownDocument }] } = await db.query('SELECT id FROM documents WHERE training_record_id=$1 AND is_active', [ownRecord]);
+  assert.deepEqual(await read(auditor, documentId), [200, 200, 204]);
+  assert.deepEqual(await read(supervisor, documentId), [200, 200, 204]);
+  assert.deepEqual(await read(employee, documentId), [403, 403, 403]);
+  assert.deepEqual(await read(employee, ownDocument), [200, 200, 204]);
+
+  const { rows } = await db.query("SELECT DISTINCT data->>'action' AS action, data->>'actor_role' AS role FROM audit_entries WHERE data->>'training_record_id' = ANY($1)", [[ownRecord, otherRecord]]);
+  const seen = rows.map((row: { role: string; action: string }) => `${row.role} ${row.action}`);
+  for (const entry of ['employee_self upload', 'supervisor replace', 'auditor view', 'auditor download', 'hr_admin upload']) assert.ok(seen.includes(entry), entry);
 });

@@ -17,6 +17,7 @@ import {
 import { parseWorkbook, planImport, summarize, buildTemplate } from './excel-import.js';
 import { attachCertificate, buildManifestTemplate, matchManifest, parseManifest, UploadError } from './bulk-upload.js';
 import { createHubRouter } from './hub-api.js';
+import { canManageRecords, canUserPerformAction } from '../shared/permissions.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -481,6 +482,30 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+const FORBIDDEN = { error: 'Your role does not allow this action.' };
+
+function requireRecordManager(req, res, next) {
+  if (!canManageRecords(req.user.role)) return res.status(403).json(FORBIDDEN);
+  next();
+}
+
+// Runs before the file is received; the rule for the specific record is checked once it is known.
+function requireUploader(req, res, next) {
+  if (req.user.role === 'auditor') return res.status(403).json(FORBIDDEN);
+  next();
+}
+
+/** Finds a document with its record and the person's current department, which the access rules depend on. */
+async function findDocument(documentId, activeOnly = false) {
+  const { rows } = await pool.query(
+    `SELECT d.s3_key, d.data, r.data AS record_data, r.personnel_id, COALESCE(NULLIF(p.data->>'department',''), r.data->>'department') AS department
+       FROM documents d JOIN training_records r ON r.id=d.training_record_id JOIN personnel p ON p.id=r.personnel_id
+      WHERE d.id=$1 AND d.deleted_at IS NULL${activeOnly ? ' AND d.is_active=TRUE' : ''}`,
+    [documentId],
+  );
+  return rows[0];
+}
+
 app.get('/api/users', requireAdmin, async (_req, res, next) => {
   try {
     const { rows } = await pool.query('SELECT id,username,display_name,role,created_at FROM app_users WHERE is_active=TRUE ORDER BY created_at,username');
@@ -519,7 +544,7 @@ app.get('/api/bootstrap', async (_req, res, next) => {
   }
 });
 
-app.post('/api/personnel', async (req, res, next) => {
+app.post('/api/personnel', requireRecordManager, async (req, res, next) => {
   try {
     const { name, role, department, email, location } = req.body || {};
     if (!name?.trim() || !role?.trim()) return res.status(400).json({ error: 'Name and role are required.' });
@@ -530,7 +555,7 @@ app.post('/api/personnel', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-app.post('/api/certifications', async (req, res, next) => {
+app.post('/api/certifications', requireRecordManager, async (req, res, next) => {
   try {
     const { competency_code, title, provider, default_category, validity_months, description } = req.body || {};
     if (!competency_code?.trim() || !title?.trim() || !provider?.trim()) return res.status(400).json({ error: 'Code, title and provider are required.' });
@@ -574,7 +599,7 @@ app.delete('/api/certifications/:certificationId', requireAdmin, async (req, res
   } finally { client.release(); }
 });
 
-app.post('/api/training-records', async (req, res, next) => {
+app.post('/api/training-records', requireRecordManager, async (req, res, next) => {
   try {
     const { personnelId, certificationId, completedDate, expiryDate } = req.body || {};
     const [personResult, certResult] = await Promise.all([
@@ -611,14 +636,15 @@ app.post('/api/notifications/read-all', async (_req, res, next) => {
 
 app.post('/api/audit/view/:documentId', async (req, res, next) => {
   try {
-    const { rows } = await pool.query('SELECT d.data, r.data AS record_data FROM documents d JOIN training_records r ON r.id=d.training_record_id WHERE d.id=$1 AND d.is_active=TRUE AND d.deleted_at IS NULL', [req.params.documentId]);
-    if (!rows.length) return res.status(404).json({ error: 'Document not found.' });
-    await addAudit(makeAudit({ action: 'view', document: rows[0].data, record: rows[0].record_data, notes: 'Opened private document preview.' }));
+    const found = await findDocument(req.params.documentId, true);
+    if (!found) return res.status(404).json({ error: 'Document not found.' });
+    if (!canUserPerformAction(req.user.role, 'view', found)) return res.status(403).json(FORBIDDEN);
+    await addAudit(makeAudit({ action: 'view', document: found.data, record: found.record_data, notes: 'Opened private document preview.', actor: req.user }));
     res.status(204).end();
   } catch (error) { next(error); }
 });
 
-app.post('/api/documents/upload', upload.single('file'), async (req, res, next) => {
+app.post('/api/documents/upload', requireUploader, upload.single('file'), async (req, res, next) => {
   let uploadedKey;
   try {
     if (!req.file) return res.status(400).json({ error: 'A file is required.' });
@@ -632,8 +658,9 @@ app.post('/api/documents/upload', upload.single('file'), async (req, res, next) 
 
     let person;
     if (payload.newPerson) {
+      if (!canManageRecords(req.user.role)) return res.status(403).json(FORBIDDEN);
       const result = await pool.query("SELECT COALESCE(MAX((substring(id from 5))::int), 1200) + 1 AS next_id FROM personnel WHERE id ~ '^EMP-[0-9]+$'");
-      person = { id: `EMP-${result.rows[0].next_id}`, ...payload.newPerson };
+      person = { ...payload.newPerson, id: `EMP-${result.rows[0].next_id}` };
     } else {
       const personResult = await pool.query('SELECT data FROM personnel WHERE id=$1', [payload.personnelId]);
       person = personResult.rows[0]?.data;
@@ -660,12 +687,14 @@ app.post('/api/documents/upload', upload.single('file'), async (req, res, next) 
 
     const oldResult = await pool.query('SELECT id,s3_key,data FROM documents WHERE training_record_id=$1 AND is_active=TRUE', [record.id]);
     const prior = oldResult.rows[0];
+    const access = { personnel_id: person.id, department: person.department || record.department };
+    if (!payload.newPerson && !canUserPerformAction(req.user.role, prior ? 'replace' : 'upload', access)) return res.status(403).json(FORBIDDEN);
     const docId = `DOC-${crypto.randomUUID()}`;
     const safeName = req.file.originalname.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(-120) || 'document';
     uploadedKey = `personnel/${person.id}/training/${record.id}/${crypto.randomUUID()}-${safeName}`;
     await s3.send(new PutObjectCommand({ Bucket: bucket, Key: uploadedKey, Body: req.file.buffer, ContentType: req.file.mimetype || 'application/octet-stream', Metadata: { 'document-id': docId, 'personnel-id': person.id, 'training-record-id': record.id } }));
 
-    const document = { id: docId, personnel_id: person.id, training_record_id: record.id, original_filename: req.file.originalname, file_extension: extension.toUpperCase(), category: payload.category, storage_provider: 'rustfs', storage_file_id: uploadedKey, mime_type: req.file.mimetype || 'application/octet-stream', file_size: req.file.size, uploaded_by: process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin', uploaded_at: new Date().toISOString(), is_active: true, version: (prior?.data?.version || 0) + 1, object_url: `/api/documents/${docId}/content`, certificate_number: payload.certificateNumber || undefined, issuing_body: payload.issuingBody || certification.provider };
+    const document = { id: docId, personnel_id: person.id, training_record_id: record.id, original_filename: req.file.originalname, file_extension: extension.toUpperCase(), category: payload.category, storage_provider: 'rustfs', storage_file_id: uploadedKey, mime_type: req.file.mimetype || 'application/octet-stream', file_size: req.file.size, uploaded_by: req.user.name || process.env.APP_LOGIN_NAME || 'Competency Monitoring Admin', uploaded_at: new Date().toISOString(), is_active: true, version: (prior?.data?.version || 0) + 1, object_url: `/api/documents/${docId}/content`, certificate_number: payload.certificateNumber || undefined, issuing_body: payload.issuingBody || certification.provider };
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -676,7 +705,7 @@ app.post('/api/documents/upload', upload.single('file'), async (req, res, next) 
       await client.query('INSERT INTO documents (id,training_record_id,s3_key,is_active,data) VALUES ($1,$2,$3,TRUE,$4)', [docId, record.id, uploadedKey, document]);
       record = { ...record, completed_date: payload.completedDate || record.completed_date, expiry_date: payload.expiryDate || record.expiry_date };
       await client.query('UPDATE training_records SET data=$2 WHERE id=$1', [record.id, record]);
-      const audit = makeAudit({ action: prior ? 'replace' : 'upload', document, record, notes: payload.notes || `${prior ? 'Replaced with' : 'Uploaded'} ${req.file.originalname}` });
+      const audit = makeAudit({ action: prior ? 'replace' : 'upload', document, record, notes: payload.notes || `${prior ? 'Replaced with' : 'Uploaded'} ${req.file.originalname}`, actor: req.user });
       await client.query('INSERT INTO audit_entries (id,timestamp,data) VALUES ($1,$2,$3)', [audit.id,audit.timestamp,audit]);
       const notification = { id:`NTF-${crypto.randomUUID()}`, title: prior ? 'Certificate Replaced' : 'Certificate Uploaded', message:`${person.name} (${record.id}): ${req.file.originalname} saved.`, timestamp:new Date().toISOString(), kind:'success', read:false };
       await client.query('INSERT INTO notifications (id,timestamp,data) VALUES ($1,$2,$3)', [notification.id,notification.timestamp,notification]);
@@ -696,12 +725,13 @@ app.post('/api/documents/upload', upload.single('file'), async (req, res, next) 
 
 app.get('/api/documents/:documentId/content', async (req, res, next) => {
   try {
-    const { rows } = await pool.query('SELECT s3_key,data FROM documents WHERE id=$1 AND deleted_at IS NULL', [req.params.documentId]);
-    if (!rows.length) return res.status(404).send('Document not found.');
-    const object = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: rows[0].s3_key }));
-    res.setHeader('Content-Type', rows[0].data.mime_type || 'application/octet-stream');
-    res.setHeader('Content-Length', String(rows[0].data.file_size));
-    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(rows[0].data.original_filename)}`);
+    const found = await findDocument(req.params.documentId);
+    if (!found) return res.status(404).send('Document not found.');
+    if (!canUserPerformAction(req.user.role, 'view', found)) return res.status(403).send(FORBIDDEN.error);
+    const object = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: found.s3_key }));
+    res.setHeader('Content-Type', found.data.mime_type || 'application/octet-stream');
+    res.setHeader('Content-Length', String(found.data.file_size));
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(found.data.original_filename)}`);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     object.Body.pipe(res);
   } catch (error) { next(error); }
@@ -709,11 +739,12 @@ app.get('/api/documents/:documentId/content', async (req, res, next) => {
 
 app.get('/api/documents/:documentId/download', async (req, res, next) => {
   try {
-    const { rows } = await pool.query('SELECT d.s3_key,d.data,r.data AS record_data FROM documents d JOIN training_records r ON r.id=d.training_record_id WHERE d.id=$1 AND d.deleted_at IS NULL', [req.params.documentId]);
-    if (!rows.length) return res.status(404).json({ error: 'Document not found.' });
-    const { s3_key: key, data: document, record_data: record } = rows[0];
+    const found = await findDocument(req.params.documentId);
+    if (!found) return res.status(404).json({ error: 'Document not found.' });
+    if (!canUserPerformAction(req.user.role, 'download', found)) return res.status(403).json(FORBIDDEN);
+    const { s3_key: key, data: document, record_data: record } = found;
     const object = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-    await addAudit(makeAudit({ action: 'download', document, record, notes: `Downloaded ${document.original_filename}.` }));
+    await addAudit(makeAudit({ action: 'download', document, record, notes: `Downloaded ${document.original_filename}.`, actor: req.user }));
     res.setHeader('Content-Type', document.mime_type || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(document.original_filename)}`);
     object.Body.pipe(res);

@@ -1,4 +1,5 @@
 import { APP_TIME_ZONE, getDaysRemaining, getValidityStatus } from '../../shared/certificate-status.js';
+import { canUserPerformAction, SELF_EMPLOYEE_ID, SUPERVISOR_DEPARTMENT } from '../../shared/permissions.js';
 import { SupportedExtension, TrainingRecord, UserRole } from '../types/training';
 
 export const EXTENSION_MIME_MAP: Record<SupportedExtension, string[]> = {
@@ -197,12 +198,12 @@ export const CURRENT_USER_BY_ROLE: Record<
   supervisor: {
     name: 'Hendra Wijaya',
     label: 'Operations Supervisor',
-    department: 'Field Operations',
+    department: SUPERVISOR_DEPARTMENT,
   },
   employee_self: {
     name: 'Budi Santoso',
     label: 'Employee (Self)',
-    employeeId: 'EMP-1042',
+    employeeId: SELF_EMPLOYEE_ID,
   },
   auditor: {
     name: 'Dian Pratiwi',
@@ -210,37 +211,7 @@ export const CURRENT_USER_BY_ROLE: Record<
   },
 };
 
-export function canUserPerformAction(
-  role: UserRole,
-  action: 'view' | 'download' | 'upload' | 'replace' | 'delete' | 'policy',
-  record?: TrainingRecord
-): boolean {
-  if (action === 'policy') {
-    return role === 'hr_admin';
-  }
-
-  if (role === 'hr_admin') {
-    return true;
-  }
-
-  if (role === 'auditor') {
-    return action === 'view' || action === 'download';
-  }
-
-  if (role === 'supervisor') {
-    if (action === 'delete') return false;
-    if (!record) return true;
-    return record.department === CURRENT_USER_BY_ROLE.supervisor.department || action === 'view' || action === 'download';
-  }
-
-  if (role === 'employee_self') {
-    const isOwn = record ? record.personnel_id === CURRENT_USER_BY_ROLE.employee_self.employeeId : false;
-    if (!isOwn) return false;
-    return action === 'view' || action === 'download' || action === 'upload';
-  }
-
-  return false;
-}
+export { canUserPerformAction };
 
 export function generateSampleCertificateImageBlob(record: TrainingRecord): Promise<Blob | null> {
   return new Promise((resolve) => {
