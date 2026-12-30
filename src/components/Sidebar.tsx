@@ -4,6 +4,7 @@ import {
   Clock,
   FileBadge2,
   FileSpreadsheet,
+  FolderUp,
   LayoutGrid,
   ShieldCheck,
   Users,
@@ -33,7 +34,10 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: typeof Award }[] = [
   { id: 'policy', label: 'Storage & Access Policy', icon: ShieldCheck },
   { id: 'users', label: 'User Management', icon: UserCog },
   { id: 'import', label: 'Import from Excel', icon: FileSpreadsheet },
+  { id: 'bulk', label: 'Bulk Upload Certificates', icon: FolderUp },
 ];
+
+const ADMIN_ONLY: NavSection[] = ['users', 'import', 'bulk'];
 
 export function Sidebar({
   activeSection,
@@ -64,7 +68,7 @@ export function Sidebar({
         </div>
 
         <nav className="px-3 py-4 space-y-1" aria-label="Primary navigation">
-          {NAV_ITEMS.filter((item) => (item.id !== 'users' && item.id !== 'import') || currentRole === 'hr_admin').map((item) => {
+          {NAV_ITEMS.filter((item) => !ADMIN_ONLY.includes(item.id) || currentRole === 'hr_admin').map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
             return (

@@ -4,9 +4,9 @@
 //   headers   : X-Hub-Timestamp (unix seconds), X-Hub-Nonce, X-Hub-Signature (hex)
 import crypto from 'node:crypto';
 import express from 'express';
+import { EXPIRING_DAYS, getDaysRemaining, getToday, getValidityStatus } from '../shared/certificate-status.js';
 
 const WINDOW_SEC = 300;
-const EXPIRING_DAYS = 45; // same threshold as the UI (src/utils/fileHelpers.ts)
 const ROLES = [
   { value: 'hr_admin', label: 'HR Admin' },
   { value: 'supervisor', label: 'Supervisor' },
@@ -170,11 +170,11 @@ export function createHubRouter({ pool, hashPassword, onUserChanged = () => {} }
         FROM training_records tr
         LEFT JOIN personnel p ON p.id = tr.personnel_id
         LEFT JOIN certifications c ON c.id = tr.certification_id`);
-    const now = Date.now();
-    const days = (iso) => Math.ceil((new Date(iso).getTime() - now) / 86_400_000);
+    const today = getToday();
+    const days = (iso) => getDaysRemaining(iso, today);
     const withExpiry = rows.filter((r) => r.expiry && !Number.isNaN(Date.parse(r.expiry)));
-    const expired = withExpiry.filter((r) => days(r.expiry) < 0).sort((a, b) => days(a.expiry) - days(b.expiry));
-    const expiring = withExpiry.filter((r) => days(r.expiry) >= 0 && days(r.expiry) <= EXPIRING_DAYS).sort((a, b) => days(a.expiry) - days(b.expiry));
+    const expired = withExpiry.filter((r) => getValidityStatus(r.expiry, today) === 'expired').sort((a, b) => days(a.expiry) - days(b.expiry));
+    const expiring = withExpiry.filter((r) => getValidityStatus(r.expiry, today) === 'expiring').sort((a, b) => days(a.expiry) - days(b.expiry));
     const missing = rows.filter((r) => !r.has_doc);
     const [{ rows: pc }, { rows: nc }] = await Promise.all([
       pool.query('SELECT count(*)::int AS n FROM personnel'),

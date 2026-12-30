@@ -158,7 +158,7 @@ export function PersonnelDirectoryView({
                       </p>
                     </td>
                     <td className="py-3.5 px-4">
-                      <p className="text-slate-900 font-medium">{person.department}</p>
+                      <p className="text-slate-900 font-medium">{person.department || '—'}</p>
                       <p className="text-slate-500 mt-0.5">{person.location}</p>
                     </td>
                     <td className="py-3.5 px-4 text-right font-mono tabular-nums">

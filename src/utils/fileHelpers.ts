@@ -1,3 +1,4 @@
+import { APP_TIME_ZONE, getDaysRemaining, getValidityStatus } from '../../shared/certificate-status.js';
 import { SupportedExtension, TrainingRecord, UserRole } from '../types/training';
 
 export const EXTENSION_MIME_MAP: Record<SupportedExtension, string[]> = {
@@ -36,6 +37,7 @@ export function formatDisplayDate(isoString: string): string {
   const date = new Date(isoString);
   if (Number.isNaN(date.getTime())) return isoString;
   return date.toLocaleDateString('en-GB', {
+    timeZone: APP_TIME_ZONE,
     day: '2-digit',
     month: 'short',
     year: 'numeric',
@@ -124,28 +126,6 @@ export function buildPrivateStoragePath(
   return `/personnel/${employeeId}/training/${trainingRecordId}/${uuid}-${safeBase}.${ext}`;
 }
 
-export function getTrainingComplianceState(
-  record: TrainingRecord
-): { label: string; tone: 'valid' | 'warning' | 'missing' } {
-  if (!record.document) {
-    return { label: 'Missing Document', tone: 'missing' };
-  }
-
-  if (record.expiry_date) {
-    const now = new Date('2026-11-29T00:00:00Z');
-    const expiry = new Date(record.expiry_date);
-    const diffDays = Math.ceil((expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-    if (diffDays < 0) {
-      return { label: 'Expired Certificate', tone: 'missing' };
-    }
-    if (diffDays <= 45) {
-      return { label: `Expiring in ${diffDays}d`, tone: 'warning' };
-    }
-  }
-
-  return { label: 'Verified', tone: 'valid' };
-}
-
 export function calculateValidUntilDate(
   completedDateIso: string,
   validityMonths: number | null
@@ -154,7 +134,7 @@ export function calculateValidUntilDate(
   const base = new Date(completedDateIso);
   if (Number.isNaN(base.getTime())) return null;
   const result = new Date(base);
-  result.setMonth(result.getMonth() + validityMonths);
+  result.setUTCMonth(result.getUTCMonth() + validityMonths);
   return result.toISOString();
 }
 
@@ -181,19 +161,18 @@ export function getValidUntilDetail(expiryDate: string | null): {
       tone: 'permanent',
     };
   }
-  const now = new Date('2026-11-29T00:00:00Z');
-  const expiry = new Date(expiryDate);
-  const diffDays = Math.ceil((expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+  const diffDays = getDaysRemaining(expiryDate) ?? 0;
+  const status = getValidityStatus(expiryDate);
   const dateLabel = formatDisplayDate(expiryDate);
 
-  if (diffDays < 0) {
+  if (status === 'expired') {
     return {
       dateLabel,
       remainingLabel: `Expired ${Math.abs(diffDays)}d ago`,
       tone: 'expired',
     };
   }
-  if (diffDays <= 45) {
+  if (status === 'expiring') {
     return {
       dateLabel,
       remainingLabel: `${diffDays}d remaining`,

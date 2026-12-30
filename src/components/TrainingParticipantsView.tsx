@@ -1,8 +1,5 @@
 import { useMemo, useState } from 'react';
 import {
-  AlertCircle,
-  CheckCircle2,
-  Clock,
   Eye,
   Plus,
   Search,
@@ -15,11 +12,12 @@ import {
   TrainingRecord,
   UserRole,
 } from '../types/training';
+import { getToday } from '../../shared/certificate-status.js';
+import { DocumentBadge, ValidityBadge } from './StatusBadges';
 import {
   calculateValidUntilDate,
   canUserPerformAction,
   formatDisplayDate,
-  getTrainingComplianceState,
   getValidUntilDetail,
 } from '../utils/fileHelpers';
 
@@ -228,7 +226,7 @@ export function TrainingParticipantsView({
       validity_months: 36,
       created_at: new Date().toISOString(),
     };
-    const completedIso = '2026-11-29T00:00:00Z';
+    const completedIso = `${getToday()}T00:00:00Z`;
     const expiryIso = calculateValidUntilDate(completedIso, cert.validity_months);
     onAssignMissingTraining({
       certification: cert,
@@ -533,7 +531,7 @@ export function TrainingParticipantsView({
                               </span>
                             </div>
                             <p className="text-xs text-slate-600 mt-0.5 truncate">
-                              {person.role} · {person.department} · {person.location}
+                              {person.role} · {person.department || 'No department'} · {person.location}
                             </p>
                           </div>
                         </div>
@@ -549,7 +547,6 @@ export function TrainingParticipantsView({
 
                       <div className={`rounded-lg px-3.5 py-1 divide-y divide-slate-200/75 ${theme.listBg}`}>
                         {matchedRecords.map((rec) => {
-                          const compliance = getTrainingComplianceState(rec);
                           const validDetail = getValidUntilDetail(rec.expiry_date);
                           const allowView = canUserPerformAction(currentRole, 'view', rec);
 
@@ -579,24 +576,8 @@ export function TrainingParticipantsView({
                               </div>
 
                               <div className="flex items-center gap-3 shrink-0">
-                                {compliance.tone === 'valid' && (
-                                  <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    Verified
-                                  </span>
-                                )}
-                                {compliance.tone === 'warning' && (
-                                  <span className="inline-flex items-center gap-1 text-[#8A640B] font-medium">
-                                    <Clock className="h-3.5 w-3.5" />
-                                    {compliance.label}
-                                  </span>
-                                )}
-                                {compliance.tone === 'missing' && (
-                                  <span className="inline-flex items-center gap-1 text-red-700 font-medium">
-                                    <AlertCircle className="h-3.5 w-3.5" />
-                                    {compliance.label}
-                                  </span>
-                                )}
+                                <ValidityBadge expiryDate={rec.expiry_date} />
+                                <DocumentBadge record={rec} />
 
                                 {rec.document && allowView && (
                                   <button
@@ -651,7 +632,7 @@ export function TrainingParticipantsView({
                             </span>
                           </div>
                           <p className="text-xs text-slate-600 mt-0.5 truncate">
-                            {person.role} · {person.department} · {person.location}
+                            {person.role} · {person.department || 'No department'} · {person.location}
                           </p>
                         </div>
                       </div>

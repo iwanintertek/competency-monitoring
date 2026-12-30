@@ -16,6 +16,7 @@ import {
   TrainingRecord,
   UserRole,
 } from '../types/training';
+import { getToday } from '../../shared/certificate-status.js';
 import {
   calculateValidUntilDate,
   formatDisplayDate,
@@ -85,7 +86,7 @@ export function CertificationCatalogView({
   const [assignPersonnelId, setAssignPersonnelId] = useState<string>(
     personnel[0]?.id ?? ''
   );
-  const [assignCompletedDate, setAssignCompletedDate] = useState<string>('2026-11-29');
+  const [assignCompletedDate, setAssignCompletedDate] = useState<string>(() => getToday());
 
   const computedMonths = useMemo(() => {
     if (validityMode === 'permanent') return null;
@@ -94,7 +95,7 @@ export function CertificationCatalogView({
   }, [validityMode, durationValue, durationUnit]);
 
   const sampleValidUntil = useMemo(() => {
-    return calculateValidUntilDate('2026-11-29T00:00:00Z', computedMonths);
+    return calculateValidUntilDate(`${getToday()}T00:00:00Z`, computedMonths);
   }, [computedMonths]);
 
   const filteredCatalog = useMemo(() => {
@@ -371,7 +372,7 @@ export function CertificationCatalogView({
 
                 <p className="text-xs text-slate-600">
                   Example: Completed{' '}
-                  <span className="font-mono tabular-nums">29 Nov 2026</span> → Valid until{' '}
+                  <span className="font-mono tabular-nums">{formatDisplayDate(getToday())}</span> → Valid until{' '}
                   <span className="font-mono tabular-nums font-semibold text-slate-900">
                     {sampleValidUntil ? formatDisplayDate(sampleValidUntil) : '—'}
                   </span>
@@ -494,7 +495,7 @@ export function CertificationCatalogView({
                           onClick={() => {
                             setAssignModalCert(item);
                             setAssignPersonnelId(personnel[0]?.id ?? '');
-                            setAssignCompletedDate('2026-11-29');
+                            setAssignCompletedDate(getToday());
                           }}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
                         >
@@ -570,7 +571,7 @@ export function CertificationCatalogView({
                 >
                   {personnel.map((person) => (
                     <option key={person.id} value={person.id}>
-                      {person.name} ({person.id}) — {person.department}
+                      {person.name} ({person.id}) — {person.department || 'No department'}
                     </option>
                   ))}
                 </select>

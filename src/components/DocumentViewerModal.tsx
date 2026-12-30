@@ -223,7 +223,7 @@ export function DocumentViewerModal({
                       {record.employee_name}
                     </h3>
                     <p className="text-sm text-slate-600 mt-0.5">
-                      {record.employee_role} · {record.department} · {record.personnel_id}
+                      {record.employee_role} · {record.department || 'No department'} · {record.personnel_id}
                     </p>
 
                     <p className="text-xs text-slate-500 mt-6">Training & Competency</p>

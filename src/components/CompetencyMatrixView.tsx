@@ -4,9 +4,9 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  Infinity as InfinityIcon,
   Minus,
   Search,
-  Upload,
 } from 'lucide-react';
 import {
   CertificationCatalogItem,
@@ -15,9 +15,17 @@ import {
   UserRole,
 } from '../types/training';
 import {
+  DOCUMENT_LABELS,
+  EXPIRING_DAYS,
+  getDocumentStatus,
+  getToday,
+  getValidityStatus,
+  VALIDITY_LABELS,
+} from '../../shared/certificate-status.js';
+import { DocumentBadge, ValidityBadge } from './StatusBadges';
+import {
   canUserPerformAction,
   formatValidityDuration,
-  getTrainingComplianceState,
   getValidUntilDetail,
 } from '../utils/fileHelpers';
 
@@ -32,7 +40,7 @@ interface CompetencyMatrixViewProps {
   onInspectEmployee: (employeeId: string) => void;
 }
 
-type MatrixRowFilter = 'all' | 'gaps' | 'expiring';
+type MatrixRowFilter = 'all' | 'gaps' | 'expiring' | 'expired' | 'missing';
 
 interface MatrixColumn {
   id: string;
@@ -41,6 +49,18 @@ interface MatrixColumn {
   provider: string;
   validity_months: number | null;
   isCatalogItem: boolean;
+}
+
+const CELL_BACKGROUND = {
+  valid: 'bg-emerald-50/35',
+  no_expiration: 'bg-emerald-50/35',
+  expiring: 'bg-[#F5D061]/25',
+  expired: 'bg-red-50/50',
+};
+
+/** Counts towards coverage: a certificate file is attached and it has not expired. */
+function isCovered(rec: TrainingRecord | undefined, today: string): boolean {
+  return Boolean(rec?.document) && getValidityStatus(rec?.expiry_date, today) !== 'expired';
 }
 
 export function CompetencyMatrixView({
@@ -53,6 +73,7 @@ export function CompetencyMatrixView({
   onUploadNewCell,
   onInspectEmployee,
 }: CompetencyMatrixViewProps) {
+  const today = getToday();
   const [searchQuery, setSearchQuery] = useState('');
   const [departmentFilter, setDepartmentFilter] = useState<string>('all');
   const [rowFilter, setRowFilter] = useState<MatrixRowFilter>('all');
@@ -106,9 +127,9 @@ export function CompetencyMatrixView({
 
   const matrixStats = useMemo(() => {
     const totalCells = personnel.length * columns.length;
-    let verified = 0;
-    let expiring = 0;
-    let missingFileOrExpired = 0;
+    const validity = { valid: 0, expiring: 0, expired: 0, no_expiration: 0 };
+    const documents = { attached: 0, missing: 0 };
+    let covered = 0;
     let notTaken = 0;
 
     for (const person of personnel) {
@@ -118,25 +139,16 @@ export function CompetencyMatrixView({
           notTaken += 1;
           continue;
         }
-        const compliance = getTrainingComplianceState(rec);
-        if (compliance.tone === 'valid') verified += 1;
-        else if (compliance.tone === 'warning') expiring += 1;
-        else missingFileOrExpired += 1;
+        validity[getValidityStatus(rec.expiry_date, today)] += 1;
+        documents[getDocumentStatus(rec)] += 1;
+        if (isCovered(rec, today)) covered += 1;
       }
     }
 
-    const coveragePercent =
-      totalCells > 0 ? Math.round(((verified + expiring) / totalCells) * 100) : 0;
+    const coveragePercent = totalCells > 0 ? Math.round((covered / totalCells) * 100) : 0;
 
-    return {
-      totalCells,
-      verified,
-      expiring,
-      missingFileOrExpired,
-      notTaken,
-      coveragePercent,
-    };
-  }, [personnel, columns, recordLookup]);
+    return { totalCells, validity, documents, covered, notTaken, coveragePercent };
+  }, [personnel, columns, recordLookup, today]);
 
   const filteredPersonnel = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -153,41 +165,30 @@ export function CompetencyMatrixView({
         if (!matchesQuery) return false;
       }
 
-      if (rowFilter === 'gaps') {
+      if (rowFilter !== 'all') {
         return columns.some((col) => {
           const rec = recordLookup.get(`${person.id}::${col.competency_code}`);
-          if (!rec) return true;
-          return getTrainingComplianceState(rec).tone === 'missing';
-        });
-      }
-
-      if (rowFilter === 'expiring') {
-        return columns.some((col) => {
-          const rec = recordLookup.get(`${person.id}::${col.competency_code}`);
+          if (rowFilter === 'gaps') return !isCovered(rec, today);
           if (!rec) return false;
-          return getTrainingComplianceState(rec).tone === 'warning';
+          if (rowFilter === 'missing') return getDocumentStatus(rec) === 'missing';
+          return getValidityStatus(rec.expiry_date, today) === rowFilter;
         });
       }
 
       return true;
     });
-  }, [personnel, columns, recordLookup, searchQuery, departmentFilter, rowFilter]);
+  }, [personnel, columns, recordLookup, searchQuery, departmentFilter, rowFilter, today]);
 
   const columnCoverage = useMemo(() => {
     return columns.map((col) => {
       let activeCount = 0;
       for (const person of filteredPersonnel) {
         const rec = recordLookup.get(`${person.id}::${col.competency_code}`);
-        if (rec && rec.document) {
-          const state = getTrainingComplianceState(rec);
-          if (state.tone === 'valid' || state.tone === 'warning') {
-            activeCount += 1;
-          }
-        }
+        if (isCovered(rec, today)) activeCount += 1;
       }
       return activeCount;
     });
-  }, [columns, filteredPersonnel, recordLookup]);
+  }, [columns, filteredPersonnel, recordLookup, today]);
 
   const handleExportCsv = () => {
     const escapeCsv = (value: string) => `"${value.replace(/"/g, '""')}"`;
@@ -196,17 +197,22 @@ export function CompetencyMatrixView({
       'Personnel Name',
       'Role',
       'Department',
-      ...columns.map((c) => `${c.competency_code} - ${c.title}`),
+      ...columns.flatMap((c) => [
+        `${c.competency_code} - ${c.title} (Validity)`,
+        `${c.competency_code} - ${c.title} (Valid Until)`,
+        `${c.competency_code} - ${c.title} (Document)`,
+      ]),
     ];
 
     const rows = filteredPersonnel.map((person) => {
-      const cells = columns.map((col) => {
+      const cells = columns.flatMap((col) => {
         const rec = recordLookup.get(`${person.id}::${col.competency_code}`);
-        if (!rec) return 'Not Taken';
-        const state = getTrainingComplianceState(rec);
-        const validDetail = getValidUntilDetail(rec.expiry_date);
-        if (!rec.document) return 'Missing Document';
-        return `${state.label} (${validDetail.dateLabel})`;
+        if (!rec) return ['Not Taken', '', ''];
+        return [
+          VALIDITY_LABELS[getValidityStatus(rec.expiry_date, today)],
+          rec.expiry_date ? getValidUntilDetail(rec.expiry_date).dateLabel : '',
+          DOCUMENT_LABELS[getDocumentStatus(rec)],
+        ];
       });
       return [person.id, person.name, person.role, person.department, ...cells]
         .map(escapeCsv)
@@ -218,7 +224,7 @@ export function CompetencyMatrixView({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'competency-matrix-2026-11-29.csv';
+    link.download = `competency-matrix-${today}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -248,8 +254,8 @@ export function CompetencyMatrixView({
         </button>
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
-        <div className="p-4 sm:p-5">
+      <div className="rounded-xl border border-slate-200 bg-slate-200 grid grid-cols-2 lg:grid-cols-5 gap-px overflow-hidden">
+        <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">Personnel (Y-Axis)</p>
           <p className="font-display text-2xl font-bold tabular-nums text-[#282F44] mt-1">
             {personnel.length}
@@ -257,7 +263,7 @@ export function CompetencyMatrixView({
           <p className="text-xs text-slate-500 mt-0.5">Active workforce rows</p>
         </div>
 
-        <div className="p-4 sm:p-5">
+        <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">Certifications (X-Axis)</p>
           <p className="font-display text-2xl font-bold tabular-nums text-[#282F44] mt-1">
             {columns.length}
@@ -265,25 +271,37 @@ export function CompetencyMatrixView({
           <p className="text-xs text-slate-500 mt-0.5">Tracked competency columns</p>
         </div>
 
-        <div className="p-4 sm:p-5">
+        <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">Active Matrix Coverage</p>
           <p className="font-display text-2xl font-bold tabular-nums text-emerald-700 mt-1">
             {matrixStats.coveragePercent}%
             <span className="text-xs font-normal text-slate-500 ml-1.5">
-              ({matrixStats.verified + matrixStats.expiring}/{matrixStats.totalCells})
+              ({matrixStats.covered}/{matrixStats.totalCells})
             </span>
           </p>
-          <p className="text-xs text-slate-500 mt-0.5">Verified + active certifications</p>
+          <p className="text-xs text-slate-500 mt-0.5">Attached and not expired</p>
         </div>
 
-        <div className="p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Gaps & Expiring</p>
-          <p className="font-display text-2xl font-bold tabular-nums text-[#8A640B] mt-1">
-            {matrixStats.expiring + matrixStats.missingFileOrExpired + matrixStats.notTaken}
+        <div className="bg-white p-4 sm:p-5">
+          <p className="text-xs font-medium text-slate-500">Validity</p>
+          <p className="font-display text-2xl font-bold tabular-nums text-red-700 mt-1">
+            {matrixStats.validity.expired}
+            <span className="text-xs font-normal text-slate-500 ml-1.5">expired</span>
           </p>
           <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-            {matrixStats.expiring} exp · {matrixStats.missingFileOrExpired} missing ·{' '}
-            {matrixStats.notTaken} not taken
+            {matrixStats.validity.expiring} expiring · {matrixStats.validity.valid} valid ·{' '}
+            {matrixStats.validity.no_expiration} no expiration
+          </p>
+        </div>
+
+        <div className="bg-white col-span-2 lg:col-span-1 p-4 sm:p-5">
+          <p className="text-xs font-medium text-slate-500">Documents</p>
+          <p className="font-display text-2xl font-bold tabular-nums text-red-700 mt-1">
+            {matrixStats.documents.missing}
+            <span className="text-xs font-normal text-slate-500 ml-1.5">missing</span>
+          </p>
+          <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+            {matrixStats.documents.attached} attached · {matrixStats.notTaken} not taken
           </p>
         </div>
       </div>
@@ -293,8 +311,10 @@ export function CompetencyMatrixView({
           {(
             [
               { id: 'all', label: 'All Personnel' },
-              { id: 'gaps', label: 'Has Missing / Gap' },
-              { id: 'expiring', label: 'Expiring Soon' },
+              { id: 'gaps', label: 'Has Gap' },
+              { id: 'expiring', label: VALIDITY_LABELS.expiring },
+              { id: 'expired', label: VALIDITY_LABELS.expired },
+              { id: 'missing', label: 'Missing Document' },
             ] as { id: MatrixRowFilter; label: string }[]
           ).map((tab) => (
             <button
@@ -322,7 +342,7 @@ export function CompetencyMatrixView({
             <option value="all">All Departments</option>
             {departments.map((dept) => (
               <option key={dept} value={dept}>
-                {dept}
+                {dept || 'No department'}
               </option>
             ))}
           </select>
@@ -343,22 +363,25 @@ export function CompetencyMatrixView({
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600">
         <span className="inline-flex items-center gap-1.5">
           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
-          Verified & Active (click to view)
-        </span>
-        <span className="text-slate-300" aria-hidden="true">
-          ·
+          Valid
         </span>
         <span className="inline-flex items-center gap-1.5">
           <Clock className="h-3.5 w-3.5 text-[#8A640B]" />
-          Expiring within 45d
+          Expiring (0–{EXPIRING_DAYS} days left)
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <AlertCircle className="h-3.5 w-3.5 text-red-700" />
+          Expired
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <InfinityIcon className="h-3.5 w-3.5 text-slate-600" />
+          No Expiration
         </span>
         <span className="text-slate-300" aria-hidden="true">
           ·
         </span>
-        <span className="inline-flex items-center gap-1.5">
-          <AlertCircle className="h-3.5 w-3.5 text-red-700" />
-          Missing Document / Expired (click to upload)
-        </span>
+        <span>Attached: click to view</span>
+        <span>Missing: click to upload</span>
         <span className="text-slate-300" aria-hidden="true">
           ·
         </span>
@@ -420,9 +443,7 @@ export function CompetencyMatrixView({
                 filteredPersonnel.map((person) => {
                   const rowActiveCount = columns.reduce((acc, col) => {
                     const rec = recordLookup.get(`${person.id}::${col.competency_code}`);
-                    if (!rec || !rec.document) return acc;
-                    const state = getTrainingComplianceState(rec);
-                    return state.tone === 'valid' || state.tone === 'warning' ? acc + 1 : acc;
+                    return isCovered(rec, today) ? acc + 1 : acc;
                   }, 0);
 
                   return (
@@ -438,7 +459,7 @@ export function CompetencyMatrixView({
                               {person.name}
                             </button>
                             <p className="text-[11px] text-slate-500 mt-0.5 truncate">
-                              <span className="font-mono">{person.id}</span> · {person.department}
+                              <span className="font-mono">{person.id}</span> · {person.department || 'No department'}
                             </p>
                           </div>
                           <span className="font-mono tabular-nums text-[11px] font-semibold text-[#282F44] shrink-0 pt-0.5">
@@ -487,112 +508,32 @@ export function CompetencyMatrixView({
                           );
                         }
 
-                        const compliance = getTrainingComplianceState(rec);
                         const validDetail = getValidUntilDetail(rec.expiry_date);
-                        const allowView = canUserPerformAction(currentRole, 'view', rec);
-                        const allowUpload = canUserPerformAction(
-                          currentRole,
-                          rec.document ? 'replace' : 'upload',
-                          rec
-                        );
-
-                        if (!rec.document) {
-                          return (
-                            <td
-                              key={col.competency_code}
-                              className="py-2.5 px-3 border-r border-slate-200 last:border-r-0 align-middle bg-red-50/40"
-                            >
-                              {allowUpload ? (
-                                <button
-                                  type="button"
-                                  onClick={() => onUploadForRecord(rec.id)}
-                                  className="w-full rounded-lg px-2.5 py-1.5 text-left hover:bg-[#F5D061]/35 transition-colors"
-                                >
-                                  <span className="inline-flex items-center gap-1 text-red-700 font-semibold">
-                                    <Upload className="h-3.5 w-3.5 shrink-0" />
-                                    No File
-                                  </span>
-                                  <span className="block text-[11px] text-slate-600 mt-0.5">
-                                    Click to upload
-                                  </span>
-                                </button>
-                              ) : (
-                                <div className="px-2.5 py-1.5">
-                                  <span className="inline-flex items-center gap-1 text-red-700 font-medium">
-                                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                                    No File
-                                  </span>
-                                </div>
-                              )}
-                            </td>
-                          );
-                        }
-
-                        if (compliance.tone === 'missing') {
-                          return (
-                            <td
-                              key={col.competency_code}
-                              className="py-2.5 px-3 border-r border-slate-200 last:border-r-0 align-middle bg-red-50/50"
-                            >
-                              <button
-                                type="button"
-                                disabled={!allowView}
-                                onClick={() => allowView && onViewDocument(rec)}
-                                className="w-full rounded-lg px-2.5 py-1.5 text-left hover:bg-red-100/60 disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-                              >
-                                <span className="inline-flex items-center gap-1 text-red-700 font-semibold">
-                                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                                  Expired
-                                </span>
-                                <span className="block font-mono tabular-nums text-[11px] text-red-700 mt-0.5">
-                                  {validDetail.dateLabel}
-                                </span>
-                              </button>
-                            </td>
-                          );
-                        }
-
-                        if (compliance.tone === 'warning') {
-                          return (
-                            <td
-                              key={col.competency_code}
-                              className="py-2.5 px-3 border-r border-slate-200 last:border-r-0 align-middle bg-[#F5D061]/25"
-                            >
-                              <button
-                                type="button"
-                                disabled={!allowView}
-                                onClick={() => allowView && onViewDocument(rec)}
-                                className="w-full rounded-lg px-2.5 py-1.5 text-left hover:bg-[#F5D061]/45 disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
-                              >
-                                <span className="inline-flex items-center gap-1 text-[#8A640B] font-semibold">
-                                  <Clock className="h-3.5 w-3.5 shrink-0" />
-                                  {compliance.label}
-                                </span>
-                                <span className="block font-mono tabular-nums text-[11px] text-[#282F44] mt-0.5">
-                                  {validDetail.dateLabel}
-                                </span>
-                              </button>
-                            </td>
-                          );
-                        }
+                        const hasDocument = rec.document !== null;
+                        const allowed = canUserPerformAction(currentRole, hasDocument ? 'view' : 'upload', rec);
 
                         return (
                           <td
                             key={col.competency_code}
-                            className="py-2.5 px-3 border-r border-slate-200 last:border-r-0 align-middle bg-emerald-50/35"
+                            className={`py-2.5 px-3 border-r border-slate-200 last:border-r-0 align-middle ${
+                              CELL_BACKGROUND[getValidityStatus(rec.expiry_date, today)]
+                            }`}
                           >
                             <button
                               type="button"
-                              disabled={!allowView}
-                              onClick={() => allowView && onViewDocument(rec)}
-                              className="w-full rounded-lg px-2.5 py-1.5 text-left hover:bg-emerald-100/50 disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
+                              disabled={!allowed}
+                              onClick={() => (hasDocument ? onViewDocument(rec) : onUploadForRecord(rec.id))}
+                              title={hasDocument ? 'View certificate' : 'Upload certificate'}
+                              className="w-full rounded-lg px-2.5 py-1.5 text-left hover:bg-[#F5D061]/35 disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
                             >
-                              <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                                Valid
-                              </span>
-                              <span className="block font-mono tabular-nums text-[11px] text-slate-600 mt-0.5">
-                                {validDetail.dateLabel}
+                              <ValidityBadge expiryDate={rec.expiry_date} />
+                              {rec.expiry_date && (
+                                <span className="block font-mono tabular-nums text-[11px] text-slate-600 mt-0.5">
+                                  {validDetail.dateLabel}
+                                </span>
+                              )}
+                              <span className="block text-[11px] mt-0.5">
+                                <DocumentBadge record={rec} />
                               </span>
                             </button>
                           </td>

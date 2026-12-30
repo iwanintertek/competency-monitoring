@@ -1,9 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  AlertCircle,
   Bell,
-  CheckCircle2,
-  Clock,
   Download,
   Eye,
   FileText,
@@ -27,6 +24,7 @@ import { TrainingParticipantsView } from './components/TrainingParticipantsView'
 import { UploadHistoryView } from './components/UploadHistoryView';
 import { UserManagementView } from './components/UserManagementView';
 import { ExcelImportView } from './components/ExcelImportView';
+import { BulkUploadView } from './components/BulkUploadView';
 import { UploadReplaceModal } from './components/UploadReplaceModal';
 import { INITIAL_STORAGE_POLICY } from './data/mockTrainingData';
 import {
@@ -42,10 +40,20 @@ import {
   UserRole,
 } from './types/training';
 import {
+  DOCUMENT_LABELS,
+  EXPIRING_DAYS,
+  getDocumentStatus,
+  getToday,
+  getValidityStatus,
+  VALIDITY_LABELS,
+  type DocumentStatus,
+  type ValidityStatus,
+} from '../shared/certificate-status.js';
+import { DocumentBadge, ValidityBadge } from './components/StatusBadges';
+import {
   canUserPerformAction,
   formatDisplayDate,
   formatFileSize,
-  getTrainingComplianceState,
   getValidUntilDetail,
 } from './utils/fileHelpers';
 
@@ -59,13 +67,21 @@ async function apiRequest(path: string, init: RequestInit = {}) {
   return response.json();
 }
 
-type StatusFilter = 'all' | 'attached' | 'missing' | 'expiring';
+type ValidityFilter = 'all' | ValidityStatus;
+type DocumentFilter = 'all' | DocumentStatus;
 
-const STATUS_TABS: { id: StatusFilter; label: string }[] = [
-  { id: 'all', label: 'All Records' },
-  { id: 'attached', label: 'Attached' },
-  { id: 'missing', label: 'Missing Document' },
-  { id: 'expiring', label: 'Expiring Soon' },
+const VALIDITY_TABS: { id: ValidityFilter; label: string }[] = [
+  { id: 'all', label: 'All Validity' },
+  { id: 'valid', label: VALIDITY_LABELS.valid },
+  { id: 'expiring', label: VALIDITY_LABELS.expiring },
+  { id: 'expired', label: VALIDITY_LABELS.expired },
+  { id: 'no_expiration', label: VALIDITY_LABELS.no_expiration },
+];
+
+const DOCUMENT_TABS: { id: DocumentFilter; label: string }[] = [
+  { id: 'all', label: 'All Documents' },
+  { id: 'attached', label: DOCUMENT_LABELS.attached },
+  { id: 'missing', label: DOCUMENT_LABELS.missing },
 ];
 
 const SECTION_BREADCRUMBS: Record<NavSection, string> = {
@@ -78,7 +94,35 @@ const SECTION_BREADCRUMBS: Record<NavSection, string> = {
   policy: 'Storage & Access Policy',
   users: 'User Management',
   import: 'Import from Excel',
+  bulk: 'Bulk Upload Certificates',
 };
+
+function FilterTabs<T extends string>({ label, tabs, value, onChange }: {
+  label: string;
+  tabs: { id: T; label: string }[];
+  value: T;
+  onChange: (id: T) => void;
+}) {
+  return (
+    <div role="group" aria-label={label} className="flex items-center gap-1 p-1 bg-[#E0E0E0] rounded-lg overflow-x-auto max-w-full">
+      {tabs.map((tab) => (
+        <button
+          key={tab.id}
+          type="button"
+          aria-pressed={value === tab.id}
+          onClick={() => onChange(tab.id)}
+          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+            value === tab.id
+              ? 'bg-[#282F44] text-white shadow-xs'
+              : 'text-[#282F44]/75 hover:text-[#282F44]'
+          }`}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
@@ -100,7 +144,8 @@ export default function App() {
   const currentRole: UserRole = currentUser?.role ?? 'employee_self';
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [validityFilter, setValidityFilter] = useState<ValidityFilter>('all');
+  const [documentFilter, setDocumentFilter] = useState<DocumentFilter>('all');
   const [employeeFilter, setEmployeeFilter] = useState<string>('all');
 
   const [uploadModalState, setUploadModalState] = useState<{
@@ -194,19 +239,17 @@ export default function App() {
   };
 
 
+  const today = getToday();
   const summary = useMemo(() => {
     const total = records.length;
-    let verified = 0;
-    let missing = 0;
-    let expiring = 0;
+    const validity = { valid: 0, expiring: 0, expired: 0, no_expiration: 0 };
+    const documents = { attached: 0, missing: 0 };
     for (const rec of records) {
-      const state = getTrainingComplianceState(rec);
-      if (state.tone === 'valid') verified += 1;
-      else if (state.tone === 'missing') missing += 1;
-      else if (state.tone === 'warning') expiring += 1;
+      validity[getValidityStatus(rec.expiry_date, today)] += 1;
+      documents[getDocumentStatus(rec)] += 1;
     }
-    return { total, verified, missing, expiring };
-  }, [records]);
+    return { total, validity, documents };
+  }, [records, today]);
 
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -214,10 +257,8 @@ export default function App() {
       if (employeeFilter !== 'all' && rec.personnel_id !== employeeFilter) {
         return false;
       }
-      const state = getTrainingComplianceState(rec);
-      if (statusFilter === 'attached' && !rec.document) return false;
-      if (statusFilter === 'missing' && rec.document !== null) return false;
-      if (statusFilter === 'expiring' && state.tone !== 'warning') return false;
+      if (validityFilter !== 'all' && getValidityStatus(rec.expiry_date, today) !== validityFilter) return false;
+      if (documentFilter !== 'all' && getDocumentStatus(rec) !== documentFilter) return false;
 
       if (!q) return true;
       return (
@@ -229,7 +270,7 @@ export default function App() {
         (rec.document?.original_filename.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [records, employeeFilter, statusFilter, searchQuery]);
+  }, [records, employeeFilter, validityFilter, documentFilter, searchQuery, today]);
 
   const viewerRecord = useMemo(
     () => records.find((r) => r.id === viewerRecordId) ?? null,
@@ -394,7 +435,7 @@ export default function App() {
         userName={currentUser?.name || ''}
         isOpenMobile={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
-        missingCount={summary.missing}
+        missingCount={summary.documents.missing}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -468,14 +509,14 @@ export default function App() {
                 <span className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-[#282F44]">Signed in · {currentUser?.name || 'User'}</span>
               </div>
 
-              <div className="rounded-xl border border-slate-200 bg-white grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
-                <div className="p-4 sm:p-5">
+              <div className="rounded-xl border border-slate-200 bg-slate-200 grid grid-cols-2 lg:grid-cols-4 gap-px overflow-hidden">
+                <div className="bg-white p-4 sm:p-5">
                   <p className="text-xs font-medium text-slate-500">Total Personnel</p>
                   <p className="font-display text-2xl font-bold tabular-nums text-[#282F44] mt-1">
                     {personnelList.length}
                   </p>
                 </div>
-                <div className="p-4 sm:p-5">
+                <div className="bg-white p-4 sm:p-5">
                   <p className="text-xs font-medium text-slate-500">Total Trainings</p>
                   <p className="font-display text-2xl font-bold tabular-nums text-[#282F44] mt-1">
                     {certificationCatalog.length}
@@ -485,42 +526,27 @@ export default function App() {
                     </span>
                   </p>
                 </div>
-                <div className="p-4 sm:p-5">
-                  <p className="text-xs font-medium text-slate-500">Verified Documents</p>
-                  <p className="font-display text-2xl font-bold tabular-nums text-emerald-700 mt-1">
-                    {summary.verified}
-                  </p>
-                </div>
-                <div className="p-4 sm:p-5">
-                  <p className="text-xs font-medium text-slate-500">Missing Evidence</p>
-                  <p className="font-display text-2xl font-bold tabular-nums text-red-700 mt-1">
-                    {summary.missing}
-                  </p>
-                </div>
-                <div className="p-4 sm:p-5">
-                  <p className="text-xs font-medium text-slate-500">Expiring Within 45 Days</p>
-                  <p className="font-display text-2xl font-bold tabular-nums text-[#8A640B] mt-1">
-                    {summary.expiring}
-                  </p>
-                </div>
+                {[
+                  { label: 'Document Attached', value: summary.documents.attached, color: 'text-emerald-700' },
+                  { label: 'Document Missing', value: summary.documents.missing, color: 'text-red-700' },
+                  { label: VALIDITY_LABELS.valid, value: summary.validity.valid, color: 'text-emerald-700' },
+                  { label: `${VALIDITY_LABELS.expiring} (0–${EXPIRING_DAYS} Days)`, value: summary.validity.expiring, color: 'text-[#8A640B]' },
+                  { label: VALIDITY_LABELS.expired, value: summary.validity.expired, color: 'text-red-700' },
+                  { label: VALIDITY_LABELS.no_expiration, value: summary.validity.no_expiration, color: 'text-[#282F44]' },
+                ].map((card) => (
+                  <div key={card.label} className="bg-white p-4 sm:p-5">
+                    <p className="text-xs font-medium text-slate-500">{card.label}</p>
+                    <p className={`font-display text-2xl font-bold tabular-nums mt-1 ${card.color}`}>
+                      {card.value}
+                    </p>
+                  </div>
+                ))}
               </div>
 
               <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-                <div className="flex items-center gap-1 p-1 bg-[#E0E0E0] rounded-lg overflow-x-auto">
-                  {STATUS_TABS.map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setStatusFilter(tab.id)}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                        statusFilter === tab.id
-                          ? 'bg-[#282F44] text-white shadow-xs'
-                          : 'text-[#282F44]/75 hover:text-[#282F44]'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <FilterTabs label="Filter by validity" tabs={VALIDITY_TABS} value={validityFilter} onChange={setValidityFilter} />
+                  <FilterTabs label="Filter by document" tabs={DOCUMENT_TABS} value={documentFilter} onChange={setDocumentFilter} />
                 </div>
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
@@ -561,25 +587,25 @@ export default function App() {
                         <th className="py-3 px-4">Document File</th>
                         <th className="py-3 px-4">Valid Until</th>
                         <th className="py-3 px-4">Upload Date</th>
-                        <th className="py-3 px-4">Status</th>
+                        <th className="py-3 px-4">Validity</th>
+                        <th className="py-3 px-4">Document</th>
                         <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 text-xs">
                       {filteredRecords.length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="py-12 px-4 text-center">
+                          <td colSpan={8} className="py-12 px-4 text-center">
                             <p className="text-sm font-medium text-slate-700">
                               No training records match the selected filters
                             </p>
                             <p className="text-xs text-slate-500 mt-1">
-                              Reset the search query or select a different status filter.
+                              Reset the search query or select different validity and document filters.
                             </p>
                           </td>
                         </tr>
                       ) : (
                         filteredRecords.map((rec) => {
-                          const compliance = getTrainingComplianceState(rec);
                           const doc = rec.document;
                           const allowView = canUserPerformAction(currentRole, 'view', rec);
                           const allowDownload = canUserPerformAction(
@@ -609,7 +635,7 @@ export default function App() {
                                 </p>
                                 <p className="text-slate-500 mt-0.5">
                                   <span className="font-mono">{rec.personnel_id}</span> ·{' '}
-                                  {rec.department}
+                                  {rec.department || 'No department'}
                                 </p>
                               </td>
 
@@ -682,24 +708,11 @@ export default function App() {
                               </td>
 
                               <td className="py-3.5 px-4 whitespace-nowrap">
-                                {compliance.tone === 'valid' && (
-                                  <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    {compliance.label}
-                                  </span>
-                                )}
-                                {compliance.tone === 'warning' && (
-                                  <span className="inline-flex items-center gap-1.5 text-[#8A640B] font-medium">
-                                    <Clock className="h-3.5 w-3.5" />
-                                    {compliance.label}
-                                  </span>
-                                )}
-                                {compliance.tone === 'missing' && (
-                                  <span className="inline-flex items-center gap-1.5 text-red-700 font-medium">
-                                    <AlertCircle className="h-3.5 w-3.5" />
-                                    {compliance.label}
-                                  </span>
-                                )}
+                                <ValidityBadge expiryDate={rec.expiry_date} />
+                              </td>
+
+                              <td className="py-3.5 px-4 whitespace-nowrap">
+                                <DocumentBadge record={rec} />
                               </td>
 
                               <td className="py-3.5 px-4 text-right whitespace-nowrap">
@@ -809,7 +822,8 @@ export default function App() {
               }
               onInspectEmployee={(employeeId) => {
                 setEmployeeFilter(employeeId);
-                setStatusFilter('all');
+                setValidityFilter('all');
+                setDocumentFilter('all');
                 setActiveSection('training');
               }}
             />
@@ -864,7 +878,8 @@ export default function App() {
               onViewDocument={handleViewDocument}
               onInspectEmployee={(employeeId) => {
                 setEmployeeFilter(employeeId);
-                setStatusFilter('all');
+                setValidityFilter('all');
+                setDocumentFilter('all');
                 setActiveSection('training');
               }}
               onAssignMissingTraining={async ({
@@ -909,7 +924,8 @@ export default function App() {
               }}
               onInspectEmployeeRecords={(employeeId) => {
                 setEmployeeFilter(employeeId);
-                setStatusFilter('all');
+                setValidityFilter('all');
+                setDocumentFilter('all');
                 setActiveSection('training');
               }}
             />
@@ -937,6 +953,13 @@ export default function App() {
 
           {activeSection === 'import' && currentRole === 'hr_admin' && (
             <ExcelImportView onImported={async () => { await loadData(); showToast('Excel import completed.', 'success'); }} />
+          )}
+
+          {/* Stays mounted so a running upload and its report survive switching pages. */}
+          {currentRole === 'hr_admin' && (
+            <div className={activeSection === 'bulk' ? '' : 'hidden'}>
+              <BulkUploadView onUploaded={loadData} />
+            </div>
           )}
         </main>
       </div>

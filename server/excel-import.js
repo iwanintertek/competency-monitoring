@@ -76,7 +76,7 @@ export function toIsoDate(value) {
   return date.toISOString().slice(0, 10);
 }
 
-function readSheet(worksheet, columns) {
+export function readSheet(worksheet, columns) {
   let headerRowNumber = 0;
   let map = {};
   // The header is the first row (within the first 5) that names at least two known columns.
@@ -90,7 +90,7 @@ function readSheet(worksheet, columns) {
     });
     if (Object.keys(candidate).length >= 2) { headerRowNumber = r; map = candidate; break; }
   }
-  if (!headerRowNumber) return { rows: [], headerFound: false };
+  if (!headerRowNumber) return { rows: [], headerFound: false, columns: [] };
   const rows = [];
   for (let r = headerRowNumber + 1; r <= worksheet.rowCount; r += 1) {
     const row = worksheet.getRow(r);
@@ -103,7 +103,7 @@ function readSheet(worksheet, columns) {
     }
     if (!empty) rows.push({ row: r, values });
   }
-  return { rows, headerFound: true };
+  return { rows, headerFound: true, columns: Object.keys(map) };
 }
 
 export async function parseWorkbook(buffer) {
@@ -119,7 +119,7 @@ export async function parseWorkbook(buffer) {
   return result;
 }
 
-const str = (value) => (value instanceof Date ? value.toISOString().slice(0, 10) : String(value ?? '').trim());
+export const str = (value) => (value instanceof Date ? value.toISOString().slice(0, 10) : String(value ?? '').trim());
 
 /**
  * Validates parsed sheets against the current data and returns the changes to make.
@@ -157,7 +157,7 @@ export function planImport(parsed, existing) {
         id: current?.id || id || `EMP-${nextNumber++}`,
         name: current && !id ? current.name : name,
         role: role || current.role,
-        department: str(values.department) || current?.department || 'Field Operations',
+        department: str(values.department) || current?.department || '',
         email: str(values.email) || current?.email || '',
         location: str(values.location) || current?.location || 'Jakarta Site',
       };
@@ -295,12 +295,12 @@ export async function buildTemplate() {
   [
     'Petunjuk import',
     '1. Isi sheet yang diperlukan saja; sheet yang kosong atau dihapus akan dilewati. Hapus baris contoh sebelum import.',
-    '2. Personnel: Employee ID boleh kosong (ID dibuat otomatis). Jika ID atau nama sudah ada, datanya diperbarui.',
+    '2. Personnel: Employee ID boleh kosong (ID dibuat otomatis). Jika ID atau nama sudah ada, datanya diperbarui. Department boleh kosong.',
     '3. Certifications: dicocokkan lewat Competency Code. Validity (months) diisi 0 untuk sertifikat tanpa masa berlaku.',
     '4. Training: isi Employee ID atau Employee Name, Competency Code dan Completed Date.',
     '   Expiry Date boleh kosong: dihitung otomatis dari masa berlaku sertifikasi.',
     '5. Format tanggal: tanggal Excel, YYYY-MM-DD, atau DD/MM/YYYY.',
-    '6. File sertifikat (PDF/gambar) tidak diimpor lewat Excel; unggah dari halaman Training & Certifications.',
+    '6. File sertifikat (PDF/gambar) tidak diimpor lewat Excel; unggah dari halaman Training & Certifications atau Bulk Upload Certificates.',
   ].forEach((line) => notes.addRow([line]));
   notes.getRow(1).font = { bold: true };
   notes.getColumn(1).width = 110;

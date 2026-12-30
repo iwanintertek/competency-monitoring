@@ -10,6 +10,9 @@ npm ci --legacy-peer-deps
 npm run dev:api
 # In a second terminal:
 npm run dev
+# Type-check and tests:
+npm run lint
+npm test
 ```
 
 ## Production deployment
@@ -29,6 +32,10 @@ Pushes to `main` should trigger deployments after its GitHub provider is connect
 The service runs the React app and an authenticated Express API in one container. PostgreSQL stores personnel, certifications, training records, user accounts, policy, notifications, and audit metadata. Private uploads are stored in the S3-compatible RustFS bucket `competency-monitoring-media` and streamed through authenticated API routes.
 
 Admins can add application accounts from **User Management** with a password of at least 4 characters. Account passwords are stored as scrypt hashes. Admins can delete an individual training record or a personnel entry; attached RustFS files are removed and audit history is retained. Both actions require an in-app confirmation.
+
+**Bulk Upload Certificates** (HR & Training Admin only) attaches many PDF, JPG, JPEG or PNG files to existing training records. An `.xlsx` manifest with File Name, Employee Name, Competency Code and Completed Date decides where each file goes; anything that does not match exactly one file and one record is reported and never uploaded. Repeating an upload is safe: a file whose content is already attached to the record is left as is.
+
+"Today", days remaining and certificate status are defined once in `shared/certificate-status.js` (calendar dates in Asia/Jakarta) and used by both the frontend and the server.
 
 Dokploy provisions the PostgreSQL resource in the `production` environment and injects its connection string, RustFS endpoint and credentials, and generated admin login into the application's environment. The local `.env.dokploy` file contains deployment credentials and is ignored by Git; never commit it. `.env.example` contains placeholders for local development only.
 

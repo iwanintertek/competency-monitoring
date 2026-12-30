@@ -15,6 +15,7 @@ import {
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { parseWorkbook, planImport, summarize, buildTemplate } from './excel-import.js';
+import { attachCertificate, buildManifestTemplate, matchManifest, parseManifest, UploadError } from './bulk-upload.js';
 import { createHubRouter } from './hub-api.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -277,7 +278,7 @@ async function getBootstrap() {
       pool.query('SELECT data FROM certifications ORDER BY id'),
       pool.query('SELECT id, personnel_id, certification_id, data FROM training_records ORDER BY id DESC'),
       pool.query('SELECT id, training_record_id, data, is_active, deleted_at FROM documents ORDER BY created_at DESC'),
-      pool.query('SELECT data FROM audit_entries ORDER BY timestamp DESC LIMIT 1000'),
+      pool.query('SELECT data FROM audit_entries ORDER BY timestamp DESC LIMIT 3000'),
       pool.query('SELECT data FROM notifications ORDER BY timestamp DESC LIMIT 500'),
       pool.query("SELECT value FROM app_settings WHERE key='storage_policy'"),
     ]);
@@ -287,7 +288,8 @@ async function getBootstrap() {
   const documentsByRecord = new Map();
   for (const row of docsResult.rows) {
     const list = documentsByRecord.get(row.training_record_id) || [];
-    list.push({ ...row.data, deleted_at: row.deleted_at });
+    // The column is authoritative: data.is_active keeps its upload-time value after a replacement.
+    list.push({ ...row.data, is_active: row.is_active, deleted_at: row.deleted_at });
     documentsByRecord.set(row.training_record_id, list);
   }
   const trainingRecords = recordsResult.rows.map((row) => {
@@ -839,12 +841,73 @@ app.post('/api/import/excel', requireAdmin, excelUpload.single('file'), async (r
   } finally { client.release(); }
 });
 
+// ---------- Bulk Upload Certificates ----------
+const storage = {
+  put: (key, body, contentType, metadata) => s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType, Metadata: metadata })),
+  remove: (key) => deleteStoredObjects([key]),
+};
+
+async function loadPolicy() {
+  const { rows } = await pool.query("SELECT value FROM app_settings WHERE key='storage_policy'");
+  return rows[0]?.value || { maxFileSizeMb: 10, allowedExtensions: [...supportedExtensions].map((ext) => ext.toUpperCase()) };
+}
+
+app.get('/api/bulk-upload/template', requireAdmin, async (_req, res, next) => {
+  try {
+    const buffer = await buildManifestTemplate();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="bulk-upload-manifest.xlsx"');
+    res.send(Buffer.from(buffer));
+  } catch (error) { next(error); }
+});
+
+// Compares the manifest with the names and sizes of the selected files. Saves nothing.
+app.post('/api/bulk-upload/preview', requireAdmin, excelUpload.single('manifest'), async (req, res, next) => {
+  try {
+    if (!req.file || path.extname(req.file.originalname).toLowerCase() !== '.xlsx') return res.status(400).json({ error: 'Choose an Excel (.xlsx) manifest.' });
+    let files;
+    try { files = JSON.parse(req.body.files); } catch { files = null; }
+    if (!Array.isArray(files) || !files.every((file) => typeof file?.name === 'string' && Number.isFinite(file.size))) return res.status(400).json({ error: 'The list of selected files is invalid.' });
+    const rows = await parseManifest(req.file.buffer);
+    const [policy, records] = await Promise.all([
+      loadPolicy(),
+      pool.query(`SELECT r.id, p.data->>'name' AS employee_name, c.data->>'competency_code' AS competency_code, r.data->>'completed_date' AS completed_date,
+                         EXISTS (SELECT 1 FROM documents d WHERE d.training_record_id=r.id AND d.is_active) AS has_document
+                    FROM training_records r JOIN personnel p ON p.id=r.personnel_id JOIN certifications c ON c.id=r.certification_id`),
+    ]);
+    res.json(matchManifest({ rows, files, records: records.rows, policy }));
+  } catch (error) { next(error); }
+});
+
+app.post('/api/bulk-upload/file', requireAdmin, upload.single('file'), async (req, res, next) => {
+  try {
+    const recordId = String(req.body?.recordId || '');
+    const fileName = path.basename(String(req.body?.fileName || '')).slice(0, 255);
+    if (!req.file || !recordId || !fileName) return res.status(400).json({ error: 'A file, its name and a training record are required.' });
+    res.json(await attachCertificate({
+      pool, storage, makeAudit, policy: await loadPolicy(), actor: req.user, recordId, fileName,
+      buffer: req.file.buffer, replaceExisting: req.body.replaceExisting === 'true',
+    }));
+  } catch (error) { next(error); }
+});
+
+// One summary notification per run instead of one per file.
+app.post('/api/bulk-upload/finish', requireAdmin, async (req, res, next) => {
+  try {
+    const [saved, failed] = [req.body?.saved, req.body?.failed];
+    if (![saved, failed].every((n) => Number.isInteger(n) && n >= 0)) return res.status(400).json({ error: 'Invalid upload summary.' });
+    await addNotification('Bulk Upload Completed', `${saved} certificate(s) saved, ${failed} failed. Uploaded by ${req.user.name}.`, failed ? 'warning' : 'success');
+    res.status(204).end();
+  } catch (error) { next(error); }
+});
+
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 
 app.use(express.static(path.join(__dirname, '../dist'), { index: false, maxAge: '1h' }));
 app.get('*', (_req, res) => res.sendFile(path.join(__dirname, '../dist/index.html')));
 
 app.use((error, req, res, _next) => {
+  if (error instanceof UploadError && !res.headersSent) return res.status(error.status).json({ error: error.message, code: error.code });
   const message = error?.message || 'Internal server error.';
   console.error(`Request failed: ${req.method} ${req.originalUrl} -> ${error?.name || 'Error'}${error?.code ? ` (${error.code})` : ''}: ${message}`);
   if (res.headersSent) return;

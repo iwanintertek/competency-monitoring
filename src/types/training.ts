@@ -19,7 +19,8 @@ export type NavSection =
   | 'history'
   | 'policy'
   | 'users'
-  | 'import';
+  | 'import'
+  | 'bulk';
 
 export interface AppUser {
   id: string;

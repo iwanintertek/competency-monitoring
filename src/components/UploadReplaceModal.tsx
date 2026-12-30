@@ -8,6 +8,7 @@ import {
   TrainingRecord,
   UserRole,
 } from '../types/training';
+import { getToday } from '../../shared/certificate-status.js';
 import {
   buildPrivateStoragePath,
   calculateValidUntilDate,
@@ -91,7 +92,7 @@ export function UploadReplaceModal({
   const [newPersonLocation, setNewPersonLocation] = useState('Jakarta Site');
 
   const [selectedCertId, setSelectedCertId] = useState<string>(catalog[0]?.id ?? '');
-  const [completedDate, setCompletedDate] = useState<string>('2026-11-29');
+  const [completedDate, setCompletedDate] = useState<string>(() => getToday());
 
   const [category, setCategory] = useState<DocumentCategory>('Training Certificate');
   const [certificateNumber, setCertificateNumber] = useState('');
@@ -137,7 +138,7 @@ export function UploadReplaceModal({
           ? catalog.find((c) => c.id === initialCertificationId)
           : undefined) ?? catalog[0];
       setSelectedCertId(preselectedCert?.id ?? '');
-      setCompletedDate('2026-11-29');
+      setCompletedDate(getToday());
       setCategory(preselectedCert?.default_category ?? 'Training Certificate');
       setCertificateNumber('');
       setIssuingBody(preselectedCert?.provider ?? '');
@@ -388,7 +389,7 @@ export function UploadReplaceModal({
                 >
                   {personnel.map((person) => (
                     <option key={person.id} value={person.id}>
-                      {person.name} ({person.id}) — {person.department}
+                      {person.name} ({person.id}) — {person.department || 'No department'}
                     </option>
                   ))}
                 </select>
